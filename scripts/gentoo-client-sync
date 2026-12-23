@@ -78,7 +78,7 @@ if [ "$(cat "$STATE/build" 2>/dev/null)" != "$build" ]; then
   done
 fi
 
-# 3. Portage: your build server is the only package source, nothing is compiled here
+# 3. Portage: your build server is the only binhost, nothing is compiled here
 rm -f "$R"/etc/portage/binrepos.conf/*.conf
 cat > "$R/etc/portage/binrepos.conf/own.conf" <<CONF
 [own]
