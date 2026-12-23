@@ -8,7 +8,7 @@ die() { echo "$*" >&2; exit 1; }
 
 NAME=amazon-cloudwatch-agent
 PKG=$PWD/overlay/app-admin/$NAME
-WORK=${WORK:-${TMPDIR:-/tmp}/gentoo-sources}      # outside of the home directory, AWS CloudShell has only 1 GB there
+WORK=${WORK:-${TMPDIR:-/tmp}/gentoo-sources}      # outside of the home directory, CloudShell has only 1 GB there
 ebuilds=("$PKG/$NAME"-*.ebuild)
 [ ${#ebuilds[@]} -eq 1 ] && [ -f "${ebuilds[0]}" ] || die "Expected exactly one ebuild in $PKG"
 P=$(basename "${ebuilds[0]}" .ebuild); VERSION=${P#"$NAME-"}
@@ -23,7 +23,7 @@ manifest() { # prints the Manifest entries of the archives
 
 case ${1:-} in
   create)    # downloads the source and its Go modules, no code is compiled here
-    command -v go >/dev/null || die "Go is missing. On Amazon Linux and in AWS CloudShell: sudo dnf install -y golang"
+    command -v go >/dev/null || die "Go is missing. On Amazon Linux and in CloudShell: sudo dnf install -y golang"
     mkdir -p "$WORK"; rm -rf "${WORK:?}/src"; mkdir "$WORK/src"
     [ "$(df -Pm "$WORK" | awk 'END{print $4}')" -ge "${MIN_FREE:-8000}" ] || die "Less than ${MIN_FREE:-8000} MB free in $WORK, set WORK to another directory"
     echo "== source of version $VERSION"

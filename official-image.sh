@@ -6,10 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 . scripts/settings.sh
 require CREATED_BY PURPOSE OWNER PRIMARY
-export AWS_REGION=$PRIMARY AWS_DEFAULT_REGION=$PRIMARY AWS_PAGER=""      # AWS CloudShell sets AWS_REGION, the AWS CLI prefers it
+export AWS_REGION=$PRIMARY AWS_DEFAULT_REGION=$PRIMARY AWS_PAGER=""      # CloudShell sets AWS_REGION, the AWS CLI prefers it
 die() { echo "$*" >&2; exit 1; }
 case ${1:-} in amd64) arch=x86_64 ;; arm64) arch=arm64 ;; *) die "Usage: $0 amd64 | arm64" ;; esac
-command -v qemu-img >/dev/null || die "qemu-img is missing. In AWS CloudShell: sudo dnf install -y qemu-img"
+command -v qemu-img >/dev/null || die "qemu-img is missing. In CloudShell: sudo dnf install -y qemu-img"
 python3 -c 'import boto3' 2>/dev/null || die "boto3 is missing: python3 -m pip install --user boto3"
 RELEASE_KEY=13EBBDBEDE7A12775DFDB1BABB572E0E2D182910      # Gentoo Automated Weekly Release Key
 scripts=$PWD/scripts

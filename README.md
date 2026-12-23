@@ -66,7 +66,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 
 - **Permissions** for CloudFormation, IAM and the services in the picture. The scripts were tested in CloudShell only. They need a Linux system with Bash, GNU coreutils and tar, curl, the AWS CLI v2, `jq` and GnuPG. `official-image.sh` also needs `qemu-img` and Python 3 with boto3, `sources.sh` needs Go.
 - **Regions:** up to two for building and one to three for clients, all different. The templates offer the 17 commercial Regions that are enabled by default. Decide on them first: the scripts do not cover adding or removing a Region later.
-- **Account plan:** the instance types of the build servers are not available in an AWS account on the Free plan.
+- **Account plan:** the instance types that the scripts use are not on the list of types for AWS accounts on the Free plan. I have not tested the setup in such an account.
 - **Spot quota:** *All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests* has to allow at least 2 vCPUs in the build Regions.
 - **Spot price:** a build server starts only below 0.05 USD per hour. In some Regions this is not enough. On December 23, 2026, the lowest price of the three Graviton types was 0.0507 USD in ap-southeast-1 and 0.0499 USD in eu-central-1. Check the price and set `SPOT_MAX_PRICE` before you run `deploy.sh servers`.
 - **Names:** the stacks, exports, the table `gentoo-builds` and the secret `gentoo/binpkg-signing-key` have fixed names, so the setup can exist once per AWS account.
@@ -244,7 +244,7 @@ bash deploy.sh external eu-west-1 us-east-1      # the second Region is optional
 
 `deploy.sh external` uploads the CA certificate to the replica bucket, so the infrastructure stack needs `ADMIN_ARN`. With a second Region, CloudFront reads from its bucket if the first one returns an error or does not answer. The command prints the address of the distribution.
 
-In a new AWS account, CloudFront can refuse the distribution with `Your account must be verified before you can add new CloudFront resources`. Only AWS Support can change this, so open a case before you start. New accounts can also have a low concurrency quota for Lambda. `deploy.sh external` then deploys the function without its limit of two parallel requests.
+In a new AWS account, CloudFront can refuse the distribution with `Your account must be verified before you can add new CloudFront resources`. Only AWS Support can lift this block, so open a case and include the message. New accounts can also have a low concurrency quota for Lambda. `deploy.sh external` then deploys the function without its limit of two parallel requests.
 
 `EXTERNAL_COUNTRIES` is an example: I allow only the German-speaking countries Germany, Austria and Switzerland (DACH). Enter the countries your servers are in. Without this setting, there is no restriction by country. The certificate is required in both cases.
 

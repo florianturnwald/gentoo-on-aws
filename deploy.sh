@@ -67,7 +67,7 @@ case "${1:-}" in
       ${SCHEDULE_STATE:+"ScheduleState=$SCHEDULE_STATE"} ${SCHEDULE_EXPRESSION:+"ScheduleExpression=$SCHEDULE_EXPRESSION"}
     ;;
   key)       # creates the signing key and stores it in Secrets Manager, the private part never stays on this machine
-    command -v gpg-agent >/dev/null || { echo "gpg-agent is missing. In AWS CloudShell: sudo dnf swap -y gnupg2-minimal gnupg2-full" >&2; exit 1; }
+    command -v gpg-agent >/dev/null || { echo "gpg-agent is missing. In CloudShell: sudo dnf swap -y gnupg2-minimal gnupg2-full" >&2; exit 1; }
     secret=gentoo/binpkg-signing-key
     [ "$(aws secretsmanager describe-secret --region "$PRIMARY" --secret-id $secret --query 'length(keys(not_null(VersionIdsToStages,`{}`)))')" = 0 ] \
       || { echo "The secret already has a value. A new key would invalidate all packages." >&2; exit 1; }
@@ -96,7 +96,7 @@ case "${1:-}" in
     optional=()      # this template has no admin access
     deploy "$2" "gentoo-servers-$3" 04-build-servers.yaml Target="$3" Architecture="$arch" ImageId="$4" RootDeviceName="$device" ${extra[@]+"${extra[@]}"}
     ;;
-  progress)  # last steps of the running build, read through Systems Manager
+  progress)  # last steps of the running build, read through SSM
     [ $# -eq 3 ] || { echo "Usage: $0 progress REGION TARGET" >&2; exit 1; }
     id=$(aws ec2 describe-instances --region "$2" --filters "Name=tag:aws:autoscaling:groupName,Values=gentoo-build-$3" \
       Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text)
@@ -159,9 +159,12 @@ case "${1:-}" in
     prefix=$(aws ec2 describe-managed-prefix-lists --region "$2" --filters "Name=prefix-list-name,Values=com.amazonaws.$2.dynamodb" \
       --query 'PrefixLists[0].PrefixListId' --output text)
     targets=$(cd ../config && ls -d */ | tr -d / | paste -sd,)
-    # the template reserves 2 concurrent requests, but Lambda has to keep 100 unreserved: new accounts can have a lower quota
-    free=$(aws lambda get-account-settings --region "$2" --query AccountLimit.UnreservedConcurrentExecutions --output text) || free=0
-    limit=2; [ "$free" -ge 102 ] || limit=0
+    # the function reserves 2 concurrent executions, and Lambda keeps at least 100 unreserved: new accounts can have a lower quota
+    free=$(aws lambda get-account-settings --region "$2" --query AccountLimit.UnreservedConcurrentExecutions --output text 2>/dev/null) || free=0
+    limit=2
+    if ! [[ $free =~ ^[0-9]+$ ]] || [ "$free" -lt 102 ]; then
+      limit=0; echo "Lambda has fewer than 102 unreserved concurrent executions in $2, the request function gets no limit" >&2
+    fi
     optional=()      # this template has no admin access
     deploy "$2" gentoo-external 06-external-access.yaml CaBundleVersion="$version" DynamoDbPrefixList="$prefix" Targets="$targets" RequestConcurrency="$limit" \
       ${3:+"FailoverRegion=$3"} ${EXTERNAL_COUNTRIES:+"AllowedCountries=$EXTERNAL_COUNTRIES"}

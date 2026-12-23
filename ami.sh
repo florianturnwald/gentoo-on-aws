@@ -6,7 +6,7 @@ NAME=gentoo-ami-build
 cd "$(dirname "$0")"
 . scripts/settings.sh
 require CREATED_BY PURPOSE OWNER PRIMARY
-export AWS_REGION=$PRIMARY AWS_DEFAULT_REGION=$PRIMARY AWS_PAGER=""      # AWS CloudShell sets AWS_REGION, the AWS CLI prefers it
+export AWS_REGION=$PRIMARY AWS_DEFAULT_REGION=$PRIMARY AWS_PAGER=""      # CloudShell sets AWS_REGION, the AWS CLI prefers it
 
 die() { echo "$*" >&2; exit 1; }
 export_value() { aws cloudformation list-exports --query "Exports[?Name=='$1'].Value" --output text; }
