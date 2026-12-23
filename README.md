@@ -252,7 +252,7 @@ All tests ran in one AWS account. Organization policies, quotas or a customer ma
 
 ## Author
 
-Florian Turnwald, [LinkedIn](https://www.linkedin.com/in/florian-turnwald-1080945b)
+Florian Turnwald, [AWS re:Post](https://repost.aws/community/users/USJXkr3qR9RjaO9IxEUVynGg), [LinkedIn](https://www.linkedin.com/in/florian-turnwald-1080945b)
 
 ## License
 
