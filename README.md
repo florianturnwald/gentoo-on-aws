@@ -45,11 +45,14 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/03-client-region.yaml` | VPC, endpoints, replica bucket and instance profile |
 | `cloudformation/04-build-servers.yaml` | Launch template and Auto Scaling group of the build servers, once per build target |
 | `cloudformation/05-client.yaml` | Test client in a client Region |
+| `cloudformation/06-external-access.yaml` | Optional: CloudFront with client certificates for servers outside AWS |
+| `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for Arm |
 | `config/amd64-base/` | The same for x86 |
 | `overlay/` | Ebuilds for packages that are not in the Gentoo repository, at the moment the Amazon CloudWatch agent |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
+| `scripts/gentoo-request` | Requests a package from a server outside AWS |
 | `scripts/prepare-ami` | Installs the AWS CLI and both scripts on the instance that becomes the AMI |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
@@ -57,6 +60,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `ami.sh` | Builds the AMI of the build servers and clients |
 | `official-image.sh` | Registers the official Gentoo cloud image as an AMI, if you have no base AMI yet |
 | `sources.sh` | Creates the source archives for the packages in `overlay/` |
+| `external-ca.sh` | Certificate authority for the client certificates of servers outside AWS |
 
 ## Before you start
 
@@ -219,15 +223,69 @@ My first x86 release took 254 minutes on a `large` instance. A first attempt had
 
 Emulation with QEMU is not an option for complete releases. In my test on a `t4g.large`, x86 emulation made the `configure` script of bash 50 times slower and compiling single C files 120 to 161 times slower. Amazon SQS keeps a job reserved for at most 12 hours.
 
+## Servers outside AWS
+
+This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts Amazon CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
+
+```bash
+bash external-ca.sh create                       # on a machine you trust, keep external-ca/ca.key offline
+export EXTERNAL_COUNTRIES=DE,AT,CH               # optional: CloudFront answers all other countries with 403
+bash deploy.sh external eu-west-1 us-east-1      # the second Region is optional
+```
+
+`deploy.sh external` uploads the CA certificate to the replica bucket, so the infrastructure stack needs `ADMIN_ARN`. With a second Region, CloudFront reads from its bucket if the first one does not answer. The command prints the address of the distribution.
+
+`EXTERNAL_COUNTRIES` is an example: I allow only the German-speaking countries Germany, Austria and Switzerland (DACH). Enter the countries your servers are in. Without this setting, there is no restriction by country. The certificate is required in both cases.
+
+The server runs Gentoo with the profile and architecture of the build target. It creates its key itself, the key never leaves the server:
+
+```bash
+install -d -m 700 /etc/gentoo-client
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$(hostname)" \
+  -keyout /etc/gentoo-client/client.key -out /etc/gentoo-client/client.csr
+```
+
+Sign the request on the machine with the CA and copy the certificate back to the server as `/etc/gentoo-client/client.crt`:
+
+```bash
+bash external-ca.sh sign client.csr 90           # valid for 90 days, prints the serial number
+```
+
+Copy `gentoo-client-key.asc` to `/etc/gentoo-client-key.asc` and both client scripts to the server, then install them with `install -m 755 gentoo-client-sync gentoo-request /usr/local/sbin/`. `/etc/gentoo-client.conf` has five lines on such a server:
+
+```bash
+TARGET=arm64-base
+KEY_FPR=0123456789ABCDEF0123456789ABCDEF01234567
+BASE=https://d111111abcdef8.cloudfront.net/releases/arm64-base
+CLIENT_CERT=/etc/gentoo-client/client.crt
+CLIENT_KEY=/etc/gentoo-client/client.key
+```
+
+```bash
+gentoo-client-sync && emerge -avuDN @world       # as on a client in AWS
+gentoo-request app-misc/tmux                     # a package from config/TARGET/allowed
+bash deploy.sh revoke eu-west-1 SERIAL           # on the machine with the AWS CLI: blocks this certificate
+```
+
+- The server needs outbound HTTPS (TCP 443) over IPv4 or IPv6, nothing else. It has no AWS credentials.
+- Without a valid certificate CloudFront closes the connection. curl then reports `Error in the HTTP2 framing layer`, there is no HTTP status.
+- A revoked certificate was refused about one minute after `deploy.sh revoke`.
+- With the address `cloudfront.net` CloudFront also accepts TLS 1.0 and 1.1. The scripts ask for TLS 1.2 or higher. A higher minimum on the side of CloudFront needs your own domain name and certificate.
+
+I tested this with a server in a VPC of its own in eu-central-1 (`cloudformation/test-external-server.yaml`). It reached CloudFront over IPv4 and IPv6 and installed 315 packages in 19 minutes without compiling. It requested `app-misc/tmux`, the release with the package was available 27 minutes later. CloudFront refused a connection without a certificate, with a certificate of another CA, with an expired and with a revoked certificate. A valid certificate from a country that was not on the list got a 403. The bucket and the function URL answered a request without CloudFront with 403. After I had removed the permission of CloudFront on the first bucket, the releases still arrived from the second one. The request metric of CloudFront did not count 100 attempts without a certificate.
+
 ## Costs
 
 The interface endpoints are billed per hour, also without a running build server: about 30 USD per month and build Region with one Availability Zone. A setup without a standby Region (`SECOND=none`) halves this. Compute, storage, data transfer between Regions, DynamoDB and the optional CloudWatch data are billed in addition.
+
+The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests.
 
 ## Clean up
 
 Delete the stacks in this order. Wait until one is gone before you delete the next one, because they use values of each other:
 
 ```bash
+aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-external                   # if you use it
 aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-client                     # in every client Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-servers-arm64-base         # in every build Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-jobs-arm64-base            # in every build Region
@@ -240,12 +298,15 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 
 - Never commit the private signing key. `deploy.sh key` stores it in AWS Secrets Manager only and removes the local copy.
 - Whoever can run commands on a build server can sign packages. Restrict the access to Session Manager and Run Command for these instances.
+- Whoever has `external-ca/ca.key` can issue client certificates that CloudFront accepts. Keep the key offline and use this CA for nothing else.
+- A client certificate allows a server to read all releases and to request the packages in `allowed`. It gives no access to AWS. Use one certificate per server, so you can revoke a single one.
 - Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source archive of the CloudWatch agent are downloaded over HTTPS without a signature check.
 
 ## Tested
 
 - Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), Arm and x86, including takeover and Spot interruptions.
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
+- Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on December 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

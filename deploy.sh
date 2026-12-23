@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET
+# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET | external REGION [FAILOVER_REGION] | revoke REGION SERIAL
 # Settings: settings.env, see settings.env.example
 set -euo pipefail
 cd "$(dirname "$0")/cloudformation"
@@ -144,6 +144,41 @@ case "${1:-}" in
   takeover)  # planned switch, also the way back after an outage
     [ $# -eq 3 ] || { echo "Usage: $0 takeover REGION TARGET" >&2; exit 1; }
     health "$2" "$3" takeover
+    ;;
+  external)  # optional: CloudFront with client certificates for servers outside AWS, needs ADMIN_ARN in the infrastructure stack
+    { [ $# -eq 2 ] || [ $# -eq 3 ]; } || { echo "Usage: $0 external REGION [FAILOVER_REGION]" >&2; exit 1; }
+    ca=${CA_FILE:-../external-ca/ca.pem}      # written by "external-ca.sh create"
+    [ -s "$ca" ] || { echo "CA certificate $ca not found, set CA_FILE to its absolute path" >&2; exit 1; }
+    account=$(aws sts get-caller-identity --query Account --output text)
+    bucket=gentoo-packages-$account-$2 key=external/ca-bundle.pem
+    # CloudFront reads the certificate once from the bucket, a new version is uploaded only if the file has changed
+    read -r etag version < <(aws s3api head-object --region "$2" --bucket "$bucket" --key $key --query '[ETag,VersionId]' --output text 2>/dev/null) || true
+    if [ "${etag:-}" != "\"$(md5sum < "$ca" | cut -d' ' -f1)\"" ]; then
+      version=$(aws s3api put-object --region "$2" --bucket "$bucket" --key $key --body "$ca" --content-type application/x-pem-file --query VersionId --output text)
+    fi
+    prefix=$(aws ec2 describe-managed-prefix-lists --region "$2" --filters "Name=prefix-list-name,Values=com.amazonaws.$2.dynamodb" \
+      --query 'PrefixLists[0].PrefixListId' --output text)
+    targets=$(cd ../config && ls -d */ | tr -d / | paste -sd,)
+    optional=()      # this template has no admin access
+    deploy "$2" gentoo-external 06-external-access.yaml CaBundleVersion="$version" DynamoDbPrefixList="$prefix" Targets="$targets" \
+      ${3:+"FailoverRegion=$3"} ${EXTERNAL_COUNTRIES:+"AllowedCountries=$EXTERNAL_COUNTRIES"}
+    arn=$(aws cloudformation describe-stacks --region "$2" --stack-name gentoo-external \
+      --query "Stacks[0].Outputs[?OutputKey=='DistributionArn'].OutputValue" --output text)
+    # the replica buckets allow this distribution to read the releases
+    [ -z "$ADMIN_ARN" ] || optional=("AdminPrincipalArn=$ADMIN_ARN")
+    for r in "$2" ${3:+"$3"}; do deploy "$r" gentoo-infrastructure 03-client-region.yaml ClientRegion="$r" ExternalDistributionArn="$arn"; done
+    aws cloudformation describe-stacks --region "$2" --stack-name gentoo-external \
+      --query "Stacks[0].Outputs[?OutputKey=='Address'].[OutputKey,OutputValue]" --output text
+    ;;
+  revoke)    # blocks one client certificate, SERIAL as printed by "external-ca.sh sign" or "external-ca.sh serial"
+    [ $# -eq 3 ] || { echo "Usage: $0 revoke REGION SERIAL" >&2; exit 1; }
+    serial=$(tr -d ': ' <<<"$3" | tr 'A-F' 'a-f' | sed 's/^0*//')
+    [[ $serial =~ ^[0-9a-f]+$ ]] || { echo "SERIAL has to be hexadecimal" >&2; exit 1; }
+    store=$(aws cloudformation describe-stacks --region "$2" --stack-name gentoo-external \
+      --query "Stacks[0].Outputs[?OutputKey=='RevocationStore'].OutputValue" --output text)
+    etag=$(aws cloudfront-keyvaluestore describe-key-value-store --kvs-arn "$store" --query ETag --output text)
+    aws cloudfront-keyvaluestore put-key --kvs-arn "$store" --key "$serial" --value revoked --if-match "$etag" \
+      --query '[ItemCount]' --output text | sed 's/^/revoked certificates: /'
     ;;
   *) sed -n 2p "$0"; exit 1 ;;
 esac
