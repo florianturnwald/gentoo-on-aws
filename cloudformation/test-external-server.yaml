@@ -213,7 +213,7 @@ Resources:
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: HTTPS to CloudFront and to Systems Manager
+          Description: HTTPS to CloudFront and to SSM
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443

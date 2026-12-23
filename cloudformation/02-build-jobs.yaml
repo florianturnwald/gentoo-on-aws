@@ -194,7 +194,7 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: DenyDataAccessFromOutsideTheVpc      # Amazon SQS itself moves the failed jobs here
+          - Sid: DenyDataAccessFromOutsideTheVpc      # SQS itself moves the failed jobs here
             Effect: Deny
             Principal: '*'
             Action:
