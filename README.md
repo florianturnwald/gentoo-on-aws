@@ -227,6 +227,10 @@ Emulation with QEMU is not an option for complete releases. In my test on a `t4g
 
 This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts Amazon CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
 
+The animation shows the setup so far, what this part adds, and the way of a requested package:
+
+![Animation: a server outside AWS presents its client certificate to CloudFront, downloads signed packages, requests a missing package through a Lambda function and installs it after the build. CloudFront refuses connections without a valid certificate](images/external-access.gif)
+
 ```bash
 bash external-ca.sh create                       # on a machine you trust, keep external-ca/ca.key offline
 export EXTERNAL_COUNTRIES=DE,AT,CH               # optional: CloudFront answers all other countries with 403
