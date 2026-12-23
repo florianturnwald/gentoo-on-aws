@@ -35,7 +35,7 @@ AGENT=/opt/aws/amazon-cloudwatch-agent
 QA_PREBUILT="${AGENT#/}/bin/*"
 
 pkg_nofetch() {
-	einfo "Create the source archives and upload them to the package bucket:"
+	einfo "Create the distfiles and upload them to the package bucket:"
 	einfo "  bash sources.sh create && bash sources.sh upload"
 }
 
