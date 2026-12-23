@@ -59,7 +59,7 @@ Parameters:
     Type: String
     Default: /dev/xvda
   InstanceType:
-    Description: 'T4g or T9g for Arm (T9g is not available in every Region), T3 for x86'
+    Description: 'T4g or T9g for arm64 (T9g is not available in every Region), T3 for amd64'
     Type: String
     Default: t4g.medium
     AllowedValues:

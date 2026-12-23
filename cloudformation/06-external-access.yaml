@@ -66,7 +66,7 @@ Parameters:
     Type: String
     AllowedPattern: '^[a-z0-9]+(-[a-z0-9]+)*(,[a-z0-9]+(-[a-z0-9]+)*)*$'
   RequestConcurrency:
-    Description: 'Package requests that are processed at the same time, 0 sets no limit'
+    Description: 'Package requests that are processed at the same time, 0 sets no limit. Lambda has to keep 100 unreserved, so use 0 in an account with a lower quota.'
     Type: Number
     Default: 2
     MinValue: 0
