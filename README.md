@@ -22,7 +22,7 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 
 1. [Building a Gentoo base AMI from the official cloud image](https://repost.aws/articles/ARJas5plOBSgG11QRUpwpIzQ/building-a-gentoo-base-ami-from-the-official-cloud-image-example-graviton-t9g-ssm-only)
 2. [Building a Gentoo base AMI from scratch with chroot](https://repost.aws/articles/ARz7JcjjDrTcuX7RpqXyWKbg/building-a-gentoo-base-ami-from-scratch-with-chroot-on-amazon-linux-example-graviton-t9g-ssm-only)
-3. The article about these build servers follows.
+3. [Gentoo build server and binhost on AWS](https://repost.aws/articles/AR2TlD57KIS-yaakIlmm4RwA/gentoo-build-server-binhost-on-aws-example-graviton-spot-two-build-regions-ssm-only)
 
 ## How it works
 
