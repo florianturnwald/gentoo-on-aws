@@ -16,7 +16,8 @@ CURL=(curl -sS --retry 3 --proto '=https,http')
 if [ -n "${CLIENT_CERT:-}" ]; then      # outside AWS: CloudFront accepts the connection only with this certificate
   : "${CLIENT_KEY:?}" "${BASE:?}"
   [[ "$CLIENT_CERT$CLIENT_KEY" != *[[:space:]]* ]] || die "CLIENT_CERT and CLIENT_KEY must not contain spaces"
-  CURL=(curl -sS --retry 3 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY")
+  # A refused certificate has no HTTP status, the connection can just stay silent: give up after 20 seconds without data
+  CURL=(curl -sS --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 20 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY")
 fi
 # prints the HTTP status, a file that does not exist gives 403 or 404
 status() { "${CURL[@]}" -o "$2" -w '%{http_code}' "$BASE/$1"; }
@@ -86,7 +87,7 @@ sync-uri = $BASE/$build/packages
 verify-signature = true
 CONF
 if [ -n "${CLIENT_CERT:-}" ]; then      # Portage downloads the index and the packages with the same certificate
-  fetch="curl -fsS --retry 3 --proto =https --tlsv1.2 --cert $CLIENT_CERT --key $CLIENT_KEY"
+  fetch="curl -fsS --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 20 --proto =https --tlsv1.2 --cert $CLIENT_CERT --key $CLIENT_KEY"
   cat >> "$R/etc/portage/binrepos.conf/own.conf" <<CONF
 fetchcommand = $fetch -o "\${DISTDIR}/\${FILE}" "\${URI}"
 resumecommand = $fetch -C - -o "\${DISTDIR}/\${FILE}" "\${URI}"

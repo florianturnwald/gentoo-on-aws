@@ -11,6 +11,6 @@ set -euo pipefail
 body="{\"target\":\"$TARGET\",\"package\":\"$1\"}"
 # Lambda accepts a request with a body only if its SHA-256 hash is part of the signature of CloudFront
 hash=$(printf %s "$body" | sha256sum | cut -d' ' -f1)
-curl -sS --fail-with-body --retry 3 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY" \
+curl -sS --fail-with-body --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 20 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY" \
   -H 'content-type: application/json' -H "x-amz-content-sha256: $hash" --data "$body" "${BASE%%/releases/*}/request"
 echo
