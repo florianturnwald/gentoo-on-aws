@@ -1,0 +1,368 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - test only: a server that stands for a machine outside AWS. Own VPC without a connection to the Gentoo VPCs, no inbound rule, outbound HTTPS only. It reaches the packages through CloudFront (06-external-access.yaml).'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+          - ExtraTagKey
+          - ExtraTagValue
+      - Label:
+          default: Server
+        Parameters:
+          - ImageId
+          - RootDeviceName
+          - InstanceType
+          - VolumeSize
+          - VpcCidr
+      - Label:
+          default: Packages
+        Parameters:
+          - Address
+          - Target
+          - KeyFingerprint
+          - PublicKey
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  ImageId:
+    Description: 'AMI built with ami.sh, copied to this Region'
+    Type: AWS::EC2::Image::Id
+  RootDeviceName:
+    Description: 'Root device name of the AMI'
+    Type: String
+    Default: /dev/xvda
+  InstanceType:
+    Description: 'T4g or T9g for Arm (T9g is not available in every Region), T3 for x86'
+    Type: String
+    Default: t4g.medium
+    AllowedValues:
+      - t4g.small
+      - t4g.medium
+      - t9g.small
+      - t9g.medium
+      - t3.medium
+      - t3.large
+  VolumeSize:
+    Description: 'Root volume in GiB, not smaller than the AMI'
+    Type: Number
+    Default: 30
+    MinValue: 30
+  VpcCidr:
+    Description: 'VPC Cidr e.g. 10.99.0.0/24, the VPC has one public Subnet of this size'
+    Type: String
+    Default: 10.99.0.0/24
+  Address:
+    Description: 'Address of the CloudFront distribution, output of the stack gentoo-external'
+    Type: String
+    AllowedPattern: 'https://[a-z0-9.-]+'
+  Target:
+    Description: 'Build target whose packages are installed'
+    Type: String
+    Default: arm64-base
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,30}'
+  KeyFingerprint:
+    Description: 'Fingerprint of the signing key, printed by deploy.sh key'
+    Type: String
+    AllowedPattern: '[0-9A-F]{40}'
+  PublicKey:
+    Description: 'Public signing key, binary export encoded with base64'
+    Type: String
+    AllowedPattern: '[A-Za-z0-9+/=]+'
+  ExtraTagKey:
+    Description: 'Optional additional tag, CloudFormation does not pass stack tags on to the volume'
+    Type: String
+    Default: ''
+  ExtraTagValue:
+    Description: 'Value of the additional tag'
+    Type: String
+    Default: ''
+
+Conditions:
+  HasExtraTag: !Not [!Equals [!Ref ExtraTagKey, '']]
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      CidrBlock: !Ref VpcCidr
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  VPCIpv6Cidr:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Like an office or a data center: the server reaches the internet over IPv4 and IPv6, nothing reaches the server
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6Cidr
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref VpcCidr
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 1, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  Ipv4Route:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  Ipv6Route:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref RouteTable
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo server outside the Gentoo VPCs, no inbound rules
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to CloudFront and to Systems Manager
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIpv6: '::/0'
+          Description: HTTPS to CloudFront over IPv6
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  # Only for Session Manager, so the test needs no SSH. The role has no access to the bucket or the build table.
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Role
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-external-test
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - ResourceType: network-interface
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-external-test
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: CREATED_BY
+              Value: !Ref TagCreatedBy
+            - Key: PURPOSE
+              Value: !Ref TagPurpose
+            - Key: OWNER
+              Value: !Ref TagOwner
+            - Key: Name
+              Value: gentoo-external-test
+
+  Instance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - Ipv4Route
+      - Ipv6Route
+      - SubnetRouteTableAssociation
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SecurityGroupIds:
+        - !Ref SecurityGroup
+      SubnetId: !Ref PublicSubnet
+      BlockDeviceMappings:
+        - DeviceName: !Ref RootDeviceName
+          Ebs:
+            VolumeSize: !Ref VolumeSize
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # The server trusts only the key of your own build servers
+          install -d -m 700 /etc/gentoo-client
+          cat > /etc/gentoo-client.conf <<'CONF'
+          TARGET=${Target}
+          KEY_FPR=${KeyFingerprint}
+          BASE=${Address}/releases/${Target}
+          CLIENT_CERT=/etc/gentoo-client/client.crt
+          CLIENT_KEY=/etc/gentoo-client/client.key
+          CONF
+          base64 -d > /etc/gentoo-client-key.asc <<'KEY'
+          ${PublicKey}
+          KEY
+          # The private key is created here and never leaves the server. The CA signs only the request.
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj '/CN=gentoo-external-test' \
+            -keyout /etc/gentoo-client/client.key -out /etc/gentoo-client/client.csr
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-test
+
+Outputs:
+  Instance:
+    Description: 'Instance ID for aws ssm start-session'
+    Value: !Ref Instance
+  SecurityGroup:
+    Description: 'The Security Group of the server'
+    Value: !Ref SecurityGroup

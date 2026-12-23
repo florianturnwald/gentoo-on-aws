@@ -28,6 +28,7 @@ Metadata:
           - AdminPrincipalArn
           - MetricNamespace
           - LogRetentionDays
+          - ExternalDistributionArn
     ParameterLabels:
       TagCreatedBy:
         default: CREATED_BY
@@ -111,12 +112,18 @@ Parameters:
     Type: Number
     Default: 14
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+  ExternalDistributionArn:
+    Description: 'Optional ARN of the CloudFront distribution of 06-external-access.yaml. It may then read the releases for servers outside AWS.'
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:cloudfront::[0-9]{12}:distribution/[A-Z0-9]+$'
 
 Conditions:
   HasSsmEndpoints: !Equals [!Ref SsmAccess, endpoint]
   TwoEndpointZones: !Equals [!Ref EndpointZones, '2']
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, '']]
   HasMonitoring: !Not [!Equals [!Ref MetricNamespace, '']]
+  HasExternalAccess: !Not [!Equals [!Ref ExternalDistributionArn, '']]
 
 Resources:
   VPC:
@@ -389,6 +396,18 @@ Resources:
             Condition:
               StringEquals:
                 'aws:SourceVpc': !Ref VPC
+          - !If
+            - HasExternalAccess
+            - Sid: ReadReleasesThroughCloudFront
+              Effect: Allow
+              Principal:
+                Service: cloudfront.amazonaws.com
+              Action: 's3:GetObject'
+              Resource: !Sub '${ReplicaBucket.Arn}/releases/*'
+              Condition:
+                StringEquals:
+                  'AWS:SourceArn': !Ref ExternalDistributionArn
+            - !Ref AWS::NoValue
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: '*'

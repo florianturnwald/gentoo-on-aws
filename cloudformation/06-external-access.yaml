@@ -1,0 +1,507 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - optional access for servers outside AWS: CloudFront with client certificates in front of the replica bucket, package requests through a Lambda function in the client VPC'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Client certificates
+        Parameters:
+          - CaBundleKey
+          - CaBundleVersion
+      - Label:
+          default: Access
+        Parameters:
+          - AllowedCountries
+          - Targets
+          - RequestConcurrency
+      - Label:
+          default: Delivery
+        Parameters:
+          - FailoverRegion
+          - PriceClass
+          - DynamoDbPrefixList
+          - LogRetentionDays
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  CaBundleKey:
+    Description: 'Key of the CA certificate (PEM) in the replica bucket of this Region. CloudFront reads it once for the trust store.'
+    Type: String
+    Default: external/ca-bundle.pem
+  CaBundleVersion:
+    Description: 'Version ID of that object. A new version replaces the certificates in the trust store.'
+    Type: String
+    MinLength: 1
+  AllowedCountries:
+    Description: 'Optional two-letter country codes separated by commas, e.g. DE,AT,CH. CloudFront then answers all other countries with 403.'
+    Type: CommaDelimitedList
+    Default: ''
+  Targets:
+    Description: 'Build targets that may be requested, separated by commas, e.g. arm64-base,amd64-base'
+    Type: String
+    AllowedPattern: '^[a-z0-9]+(-[a-z0-9]+)*(,[a-z0-9]+(-[a-z0-9]+)*)*$'
+  RequestConcurrency:
+    Description: 'Package requests that are processed at the same time, 0 sets no limit'
+    Type: Number
+    Default: 2
+    MinValue: 0
+  FailoverRegion:
+    Description: 'Optional second client Region. CloudFront reads from its replica bucket if this Region does not answer.'
+    Type: String
+    Default: none
+    AllowedPattern: '^(none|[a-z]{2}-[a-z]+-[0-9])$'
+  PriceClass:
+    Description: 'Edge locations that serve the packages'
+    Type: String
+    Default: PriceClass_100
+    AllowedValues:
+      - PriceClass_100
+      - PriceClass_200
+      - PriceClass_All
+  DynamoDbPrefixList:
+    Description: 'Managed prefix list of DynamoDB in this Region (com.amazonaws.REGION.dynamodb)'
+    Type: String
+    AllowedPattern: '^pl-[0-9a-f]+$'
+  LogRetentionDays:
+    Description: 'Days until CloudWatch Logs deletes the log of the package requests'
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+
+Conditions:
+  HasCountries: !Not [!Equals [!Join ['', !Ref AllowedCountries], '']]
+  HasFailover: !Not [!Equals [!Ref FailoverRegion, none]]
+  LimitsRequests: !Not [!Equals [!Ref RequestConcurrency, 0]]
+
+Resources:
+  # ---------------------------------------------------------------- package requests
+  RequestLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/gentoo-external-request
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-request
+
+  RequestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /gentoo-external/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        # network interfaces in the VPC and the log
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: request-build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # the same right as a client in the VPC: a request, nothing else
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringLike':
+                    'dynamodb:LeadingKeys': ['request#*']
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-request
+
+  RequestSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo package requests, no inbound rules
+      VpcId: !ImportValue Gentoo-VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          DestinationPrefixListId: !Ref DynamoDbPrefixList
+          Description: HTTPS to the DynamoDB gateway endpoint
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-request
+
+  RequestFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: RequestLogs
+    Properties:
+      FunctionName: gentoo-external-request
+      Description: Writes the package request of a server outside AWS into the build table
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt RequestRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      ReservedConcurrentExecutions: !If [LimitsRequests, !Ref RequestConcurrency, !Ref AWS::NoValue]
+      # In the client VPC: the build table accepts requests only through the gateway endpoint of a known VPC
+      VpcConfig:
+        SubnetIds:
+          - !ImportValue Gentoo-Private-SubnetA
+          - !ImportValue Gentoo-Private-SubnetB
+        SecurityGroupIds:
+          - !Ref RequestSecurityGroup
+      Environment:
+        Variables:
+          TARGETS: !Ref Targets
+      Code:
+        ZipFile: |
+          import base64
+          import json
+          import os
+          import re
+          import time
+
+          import boto3
+          from botocore.config import Config
+
+          TARGETS = set(os.environ["TARGETS"].split(","))
+          # the same pattern as on the build server, which also checks the list config/TARGET/allowed
+          PACKAGE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)?/[A-Za-z0-9+_][A-Za-z0-9+_-]*")
+          table = boto3.client("dynamodb", config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}))
+
+
+          def reply(code, **body):
+              return {"statusCode": code, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
+
+
+          def handler(event, context):
+              if event.get("requestContext", {}).get("http", {}).get("method") != "POST":
+                  return reply(405, error="use POST")
+              try:
+                  raw = event.get("body") or ""
+                  if event.get("isBase64Encoded"):
+                      raw = base64.b64decode(raw).decode()
+                  data = json.loads(raw)
+                  target, package = data["target"], data["package"]
+              except (ValueError, KeyError, TypeError):
+                  return reply(400, error="expected JSON with target and package")
+              if not isinstance(target, str) or target not in TARGETS:
+                  return reply(400, error="unknown target")
+              if not isinstance(package, str) or len(package) > 100 or not PACKAGE.fullmatch(package):
+                  return reply(400, error="invalid package name")
+              # CloudFront sets these headers from the client certificate, the function URL accepts no other caller
+              headers = event.get("headers") or {}
+              serial = headers.get("cloudfront-viewer-cert-serial-number", "")
+              subject = headers.get("cloudfront-viewer-cert-subject", "")
+              item = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + package.split("/")[1]
+              table.put_item(TableName="gentoo-builds", Item={
+                  "target": {"S": "request#" + target},
+                  "item": {"S": item},
+                  "package": {"S": package},
+                  "requester": {"S": (subject + " " + serial).strip()[:200] or "unknown"},
+              })
+              print(json.dumps({"request": item, "target": target, "package": package, "serial": serial, "subject": subject}))
+              return reply(202, request=item, target=target, package=package)
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external-request
+
+  RequestUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt RequestFunction.Arn
+      AuthType: AWS_IAM
+
+  # Only this distribution may call the function URL
+  RequestUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt RequestFunction.Arn
+      Action: 'lambda:InvokeFunctionUrl'
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  RequestInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt RequestFunction.Arn
+      Action: 'lambda:InvokeFunction'
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  # ---------------------------------------------------------------- client certificates
+  TrustStore:
+    Type: AWS::CloudFront::TrustStore
+    Properties:
+      Name: !Sub 'gentoo-external-${AWS::Region}'
+      CaCertificatesBundleSource:
+        CaCertificatesBundleS3Location:
+          Bucket: !ImportValue Gentoo-Package-Bucket
+          Key: !Ref CaBundleKey
+          Region: !Ref AWS::Region
+          Version: !Ref CaBundleVersion
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external
+
+  # Serial numbers of revoked certificates, filled by "deploy.sh revoke"
+  RevocationStore:
+    Type: AWS::CloudFront::KeyValueStore
+    Properties:
+      Name: !Sub 'gentoo-revoked-certificates-${AWS::Region}'
+      Comment: Serial numbers of revoked client certificates
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external
+
+  RevocationFunction:
+    Type: AWS::CloudFront::ConnectionFunction
+    Properties:
+      Name: !Sub 'gentoo-revocation-check-${AWS::Region}'
+      AutoPublish: true
+      ConnectionFunctionConfig:
+        Comment: Denies the TLS connection of a revoked client certificate
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt RevocationStore.Arn
+      # CloudFront has already checked the certificate against the trust store when this function runs
+      ConnectionFunctionCode: |
+        import cf from 'cloudfront';
+
+        async function connectionHandler(connection) {
+            // one spelling for all serial numbers: hexadecimal, lower case, no colons, no leading zeros
+            const serial = connection.clientCertificate.certificates.leaf.serialNumber
+                .replaceAll(':', '').toLowerCase().replace(/^0+/, '');
+            if (await cf.kvs().exists(serial)) {
+                connection.logCustomData('revoked ' + serial);
+                return connection.deny();
+            }
+            return connection.allow();
+        }
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external
+
+  # ---------------------------------------------------------------- CloudFront
+  BucketAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'gentoo-packages-${AWS::Region}'
+        Description: Signs the requests to the replica bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  RequestAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'gentoo-request-${AWS::Region}'
+        Description: Signs the requests to the function URL
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # What the function receives besides the body: who asked. CloudFront reads the header x-amz-content-sha256
+  # of the request itself for its signature, an origin request policy must not contain it.
+  RequestHeaders:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub 'gentoo-request-${AWS::Region}'
+        Comment: Client certificate for the package requests
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers:
+            - Content-Type
+            - CloudFront-Viewer-Cert-Subject
+            - CloudFront-Viewer-Cert-Serial-Number
+        CookiesConfig:
+          CookieBehavior: none
+        QueryStringsConfig:
+          QueryStringBehavior: none
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Gentoo packages for servers outside AWS
+        HttpVersion: http2      # client certificates are not supported with HTTP/3
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        ViewerMtlsConfig:
+          Mode: required
+          TrustStoreConfig:
+            TrustStoreId: !GetAtt TrustStore.Id
+            AdvertiseTrustStoreCaNames: false
+            IgnoreCertificateExpiry: false
+        ConnectionFunctionAssociation:
+          Id: !GetAtt RevocationFunction.Id
+        Restrictions:
+          GeoRestriction: !If
+            - HasCountries
+            - RestrictionType: whitelist
+              Locations: !Ref AllowedCountries
+            - RestrictionType: none
+        Origins:
+          - Id: !If [HasFailover, packages-primary, packages]
+            DomainName: !Sub 'gentoo-packages-${AWS::AccountId}-${AWS::Region}.s3.${AWS::Region}.amazonaws.com'
+            OriginAccessControlId: !GetAtt BucketAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - !If
+            - HasFailover
+            - Id: packages-failover
+              DomainName: !Sub 'gentoo-packages-${AWS::AccountId}-${FailoverRegion}.s3.${FailoverRegion}.amazonaws.com'
+              OriginAccessControlId: !GetAtt BucketAccess.Id
+              S3OriginConfig:
+                OriginAccessIdentity: ''
+            - !Ref AWS::NoValue
+          - Id: request
+            DomainName: !Select [2, !Split ['/', !GetAtt RequestUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt RequestAccess.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        OriginGroups: !If
+          - HasFailover
+          - Quantity: 1
+            Items:
+              - Id: packages
+                # 403 and 404: S3 answers a missing file or a missing permission this way
+                FailoverCriteria:
+                  StatusCodes:
+                    Quantity: 6
+                    Items: [403, 404, 500, 502, 503, 504]
+                Members:
+                  Quantity: 2
+                  Items:
+                    - OriginId: packages-primary
+                    - OriginId: packages-failover
+          - !Ref AWS::NoValue
+        # A release never changes: its files are stored under the build ID
+        DefaultCacheBehavior:
+          TargetOriginId: packages
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6      # managed policy CachingOptimized
+        CacheBehaviors:
+          # CURRENT names the active release and changes with every build
+          - PathPattern: '/releases/*/CURRENT'
+            TargetOriginId: packages
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: false
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad      # managed policy CachingDisabled
+          - PathPattern: '/request'
+            TargetOriginId: request
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: false
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad      # managed policy CachingDisabled
+            OriginRequestPolicyId: !Ref RequestHeaders
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-external
+
+Outputs:
+  Address:
+    Description: 'BASE for /etc/gentoo-client.conf on a server outside AWS, followed by /releases/TARGET'
+    Value: !Sub 'https://${Distribution.DomainName}'
+  DistributionId:
+    Description: 'The CloudFront distribution'
+    Value: !Ref Distribution
+  DistributionArn:
+    Description: 'The ARN of the distribution, the replica bucket allows it to read the releases'
+    Value: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  RevocationStore:
+    Description: 'The key value store with the serial numbers of revoked certificates'
+    Value: !GetAtt RevocationStore.Arn
+  TrustStore:
+    Description: 'The trust store with the CA certificate'
+    Value: !GetAtt TrustStore.Id
+  RequestFunction:
+    Description: 'The function that writes package requests into the build table'
+    Value: !Ref RequestFunction
