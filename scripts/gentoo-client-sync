@@ -1,6 +1,7 @@
 #!/bin/bash
 # Binds a Gentoo client to the packages and the repository snapshot of your own build servers.
 # Needs /etc/gentoo-client.conf with TARGET and KEY_FPR, and the public key in /etc/gentoo-client-key.asc.
+# A server outside AWS also sets BASE (CloudFront address/releases/TARGET), CLIENT_CERT and CLIENT_KEY.
 # Usage: gentoo-client-sync, then for example: emerge -avuDN @world
 set -euo pipefail
 
@@ -11,9 +12,15 @@ GPGHOME="$R/etc/portage/gnupg"
 REPOS="$R/var/db/repos"
 STATE="$R/var/lib/gentoo-client"
 die() { echo "gentoo-client-sync: $*" >&2; exit 1; }
+CURL=(curl -sS --retry 3 --proto '=https,http')
+if [ -n "${CLIENT_CERT:-}" ]; then      # outside AWS: CloudFront accepts the connection only with this certificate
+  : "${CLIENT_KEY:?}" "${BASE:?}"
+  [[ "$CLIENT_CERT$CLIENT_KEY" != *[[:space:]]* ]] || die "CLIENT_CERT and CLIENT_KEY must not contain spaces"
+  CURL=(curl -sS --retry 3 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY")
+fi
 # prints the HTTP status, a file that does not exist gives 403 or 404
-status() { curl -sS --retry 3 --proto '=https,http' -o "$2" -w '%{http_code}' "$BASE/$1"; }
-get() { curl -fsS --retry 3 --proto '=https,http' -o "$2" "$BASE/$1" || die "download failed: $1"; }
+status() { "${CURL[@]}" -o "$2" -w '%{http_code}' "$BASE/$1"; }
+get() { "${CURL[@]}" -f -o "$2" "$BASE/$1" || die "download failed: $1"; }
 
 if [ -z "${BASE:-}" ]; then
   imds=http://169.254.169.254/latest
@@ -78,6 +85,13 @@ priority = 9999
 sync-uri = $BASE/$build/packages
 verify-signature = true
 CONF
+if [ -n "${CLIENT_CERT:-}" ]; then      # Portage downloads the index and the packages with the same certificate
+  fetch="curl -fsS --retry 3 --proto =https --tlsv1.2 --cert $CLIENT_CERT --key $CLIENT_KEY"
+  cat >> "$R/etc/portage/binrepos.conf/own.conf" <<CONF
+fetchcommand = $fetch -o "\${DISTDIR}/\${FILE}" "\${URI}"
+resumecommand = $fetch -C - -o "\${DISTDIR}/\${FILE}" "\${URI}"
+CONF
+fi
 rm -f "$R"/etc/portage/repos.conf/gentoo.conf
 cat > "$R/etc/portage/repos.conf/gentoo.conf" <<CONF
 [DEFAULT]

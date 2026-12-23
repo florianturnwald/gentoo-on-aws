@@ -1,0 +1,16 @@
+#!/bin/bash
+# Requests a package from your own build servers, for a server outside AWS that reaches them through CloudFront.
+# Needs /etc/gentoo-client.conf with TARGET, BASE, CLIENT_CERT and CLIENT_KEY. Usage: gentoo-request CATEGORY/PACKAGE
+set -euo pipefail
+
+. "${ROOT_PREFIX:-}/etc/gentoo-client.conf"      # ROOT_PREFIX only for tests
+: "${TARGET:?}" "${BASE:?}" "${CLIENT_CERT:?}" "${CLIENT_KEY:?}"
+[ $# -eq 1 ] || { echo "Usage: $0 CATEGORY/PACKAGE" >&2; exit 1; }
+[[ $1 =~ ^[a-z0-9]+(-[a-z0-9]+)?/[A-Za-z0-9+_][A-Za-z0-9+_-]*$ ]] || { echo "gentoo-request: invalid package name: $1" >&2; exit 1; }
+
+body="{\"target\":\"$TARGET\",\"package\":\"$1\"}"
+# Lambda accepts a request with a body only if its SHA-256 hash is part of the signature of CloudFront
+hash=$(printf %s "$body" | sha256sum | cut -d' ' -f1)
+curl -sS --fail-with-body --retry 3 --proto '=https' --tlsv1.2 --cert "$CLIENT_CERT" --key "$CLIENT_KEY" \
+  -H 'content-type: application/json' -H "x-amz-content-sha256: $hash" --data "$body" "${BASE%%/releases/*}/request"
+echo
