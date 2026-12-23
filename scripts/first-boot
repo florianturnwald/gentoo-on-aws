@@ -5,7 +5,7 @@ exec > /var/log/gentoo-first-boot.log 2>&1
 set -euxo pipefail
 export HOME=/root LC_ALL=C.UTF-8
 
-# The SSM Agent comes first, so a problem in the next steps can be examined through Systems Manager
+# The SSM Agent comes first, so a problem in the next steps can be examined through SSM
 imds=http://169.254.169.254/latest
 token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' $imds/api/token)
 region=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/region)
