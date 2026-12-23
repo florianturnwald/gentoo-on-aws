@@ -59,7 +59,7 @@ case "${1:-}" in
     ;;
   jobs)      # once per target and build Region
     [ $# -eq 4 ] || { echo "Usage: $0 jobs REGION TARGET ARCH" >&2; exit 1; }
-    # ARM is built in the first Region, x86 in the second one
+    # arm64 is built in the first Region, amd64 in the second one
     if [ "$4" = arm64 ] || [ "$SECOND" = none ]; then active=$PRIMARY standby=$SECOND; else active=$SECOND standby=$PRIMARY; fi
     stream=$(aws dynamodb describe-table --region "$2" --table-name gentoo-builds --query Table.LatestStreamArn --output text)
     deploy "$2" "gentoo-jobs-$3" 02-build-jobs.yaml Target="$3" Architecture="$4" ActiveRegion="$active" StandbyRegion="$standby" \
@@ -132,7 +132,7 @@ case "${1:-}" in
     if [ -f ../overlay/app-admin/amazon-cloudwatch-agent/Manifest ]; then
       aws s3 sync --region "$PRIMARY" --delete ../overlay/ "s3://gentoo-packages-$account-$PRIMARY/config/$2/overlay/"
     else
-      echo "overlay/ is not uploaded, it needs the source archives first: bash sources.sh create" >&2
+      echo "overlay/ is not uploaded, it needs the distfiles first: bash sources.sh create" >&2
     fi
     aws s3 ls --region "$PRIMARY" --recursive "s3://gentoo-packages-$account-$PRIMARY/config/$2/"
     ;;
@@ -159,8 +159,11 @@ case "${1:-}" in
     prefix=$(aws ec2 describe-managed-prefix-lists --region "$2" --filters "Name=prefix-list-name,Values=com.amazonaws.$2.dynamodb" \
       --query 'PrefixLists[0].PrefixListId' --output text)
     targets=$(cd ../config && ls -d */ | tr -d / | paste -sd,)
+    # the template reserves 2 concurrent requests, but Lambda has to keep 100 unreserved: new accounts can have a lower quota
+    free=$(aws lambda get-account-settings --region "$2" --query AccountLimit.UnreservedConcurrentExecutions --output text) || free=0
+    limit=2; [ "$free" -ge 102 ] || limit=0
     optional=()      # this template has no admin access
-    deploy "$2" gentoo-external 06-external-access.yaml CaBundleVersion="$version" DynamoDbPrefixList="$prefix" Targets="$targets" \
+    deploy "$2" gentoo-external 06-external-access.yaml CaBundleVersion="$version" DynamoDbPrefixList="$prefix" Targets="$targets" RequestConcurrency="$limit" \
       ${3:+"FailoverRegion=$3"} ${EXTERNAL_COUNTRIES:+"AllowedCountries=$EXTERNAL_COUNTRIES"}
     arn=$(aws cloudformation describe-stacks --region "$2" --stack-name gentoo-external \
       --query "Stacks[0].Outputs[?OutputKey=='DistributionArn'].OutputValue" --output text)

@@ -2,21 +2,21 @@
 
 Compile Gentoo packages once, install them on EC2 instances in several AWS Regions.
 
-This repository contains the CloudFormation templates and scripts for your own Gentoo build servers on AWS. A build server starts only when there is work, compiles and signs the packages, and stops again. Gentoo clients install the result as binary packages from an Amazon S3 bucket in their own Region.
+This repository contains the CloudFormation templates and scripts for your own Gentoo build servers on AWS. A build server starts only when there is work, compiles and signs the packages, and stops again. Gentoo clients install the result as binary packages from an S3 bucket in their own Region.
 
-![Animation: a build server compiles packages, Amazon S3 replicates them, clients install them, and the standby Region takes over after an outage](images/overview.gif)
+![Animation: a build server compiles packages, S3 replicates them, clients install them, and the standby Region takes over after an outage](images/overview.gif)
 
 ## What it is for
 
 Gentoo compiles packages from source. On every single instance this costs time and CPU, and the instance needs access to the Gentoo servers. This setup moves the work to one place:
 
-- **Your own source.** After the setup, the clients get their packages and the Portage repository only from your build servers. Every client checks the signatures with your key.
+- **Your own source.** After the setup, the clients get their packages and the Gentoo ebuild repository only from your build servers. Every client checks the signatures with your key.
 - **One build for all instances.** The clients install signed binary packages and compile nothing.
-- **No open ports.** All instances are in private subnets without public IPv4 addresses, inbound rules or SSH. Outbound IPv6 traffic uses an egress-only internet gateway, which accepts no connections from the internet. Access is through AWS Systems Manager.
+- **No open ports.** All instances are in private subnets without public IPv4 addresses, inbound rules or SSH. Outbound IPv6 traffic uses an egress-only internet gateway, which accepts no connections from the internet. Access is through SSM Session Manager.
 - **Low compute costs.** One Spot Instance with 2 vCPUs runs only while packages are built.
 - **A standby Region.** If the build Region sends no heartbeat for more than 30 minutes, the other one takes over.
 
-Gentoo also offers official binary packages. Your own build servers are useful if you want your own USE flags, compiler options, package selection or signing key.
+Gentoo also offers official binary packages. Your own build servers are useful if you want your own USE flags, `CFLAGS`, package selection or signing key.
 
 This repository is meant for people who run Gentoo on EC2 or want to try it, and as an example of how these AWS services work together. It belongs to the AWS re:Post article series "Gentoo on AWS":
 
@@ -47,9 +47,9 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/05-client.yaml` | Test client in a client Region |
 | `cloudformation/06-external-access.yaml` | Optional: CloudFront with client certificates for servers outside AWS |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
-| `config/arm64-base/` | Portage configuration and package lists of the build target for Arm |
-| `config/amd64-base/` | The same for x86 |
-| `overlay/` | Ebuilds for packages that are not in the Gentoo repository, at the moment the Amazon CloudWatch agent |
+| `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
+| `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
+| `overlay/` | Ebuilds for packages that are not in the Gentoo ebuild repository, at the moment the CloudWatch agent |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
 | `scripts/gentoo-request` | Requests a package from a server outside AWS |
@@ -59,15 +59,16 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `deploy.sh` | Deploys the templates in the right order |
 | `ami.sh` | Builds the AMI of the build servers and clients |
 | `official-image.sh` | Registers the official Gentoo cloud image as an AMI, if you have no base AMI yet |
-| `sources.sh` | Creates the source archives for the packages in `overlay/` |
+| `sources.sh` | Creates the distfiles for the packages in `overlay/` |
 | `external-ca.sh` | Certificate authority for the client certificates of servers outside AWS |
 
 ## Before you start
 
-- **Permissions** for CloudFormation, IAM and the services in the picture. The scripts were tested in AWS CloudShell only. They need a Linux system with Bash, GNU coreutils and tar, curl, the AWS CLI v2, `jq` and GnuPG. `official-image.sh` also needs `qemu-img` and Python 3 with boto3, `sources.sh` needs Go.
+- **Permissions** for CloudFormation, IAM and the services in the picture. The scripts were tested in CloudShell only. They need a Linux system with Bash, GNU coreutils and tar, curl, the AWS CLI v2, `jq` and GnuPG. `official-image.sh` also needs `qemu-img` and Python 3 with boto3, `sources.sh` needs Go.
 - **Regions:** up to two for building and one to three for clients, all different. The templates offer the 17 commercial Regions that are enabled by default. Decide on them first: the scripts do not cover adding or removing a Region later.
+- **Account plan:** the instance types of the build servers are not available in an AWS account on the Free plan.
 - **Spot quota:** *All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests* has to allow at least 2 vCPUs in the build Regions.
-- **Spot price:** a build server starts only below 0.05 USD per hour. In some Regions this is not enough. On December 23, 2026, the lowest price of the three Arm types was 0.0507 USD in ap-southeast-1 and 0.0499 USD in eu-central-1. Check the price and set `SPOT_MAX_PRICE` before you run `deploy.sh servers`.
+- **Spot price:** a build server starts only below 0.05 USD per hour. In some Regions this is not enough. On December 23, 2026, the lowest price of the three Graviton types was 0.0507 USD in ap-southeast-1 and 0.0499 USD in eu-central-1. Check the price and set `SPOT_MAX_PRICE` before you run `deploy.sh servers`.
 - **Names:** the stacks, exports, the table `gentoo-builds` and the secret `gentoo/binpkg-signing-key` have fixed names, so the setup can exist once per AWS account.
 
 The AMI is built on a temporary instance. It needs an instance profile with the managed policy `AmazonSSMManagedInstanceCore`. If you have none:
@@ -126,7 +127,7 @@ bash ami.sh image      # creates the AMI
 bash ami.sh cleanup    # terminates the instance
 ```
 
-Without a base AMI you can start from the official cloud image, for Arm or x86. It is prepared at its first boot in the private subnet, without a key pair:
+Without a base AMI you can start from the official cloud image, for arm64 or amd64. It is prepared at its first boot in the private subnet, without a key pair:
 
 ```bash
 sudo dnf install -y qemu-img                           # in CloudShell
@@ -167,7 +168,7 @@ bash deploy.sh client eu-west-1 arm64-base ami-0a1b2c3d4e5f67890      # CLIENT_T
 If the instance type does not exist in the first Availability Zone of your account, set `CLIENT_ZONE=B`. Then run this on the client in Session Manager:
 
 ```bash
-sudo gentoo-client-sync          # current release: repository snapshot and package source
+sudo gentoo-client-sync          # current release: repository snapshot and binrepos.conf
 sudo emerge -avuDN @world        # installs signed packages without compiling
 ```
 
@@ -178,9 +179,11 @@ aws dynamodb put-item --region eu-west-1 --table-name gentoo-builds --item \
   '{"target":{"S":"request#arm64-base"},"item":{"S":"'$(date -u +%Y%m%dT%H%M%SZ)'-htop"},"package":{"S":"sys-process/htop"}}'
 ```
 
-## Your own packages: Amazon CloudWatch agent
+<a id="your-own-packages-amazon-cloudwatch-agent"></a>
 
-The agent is not in the Gentoo repository. `overlay/` contains an ebuild that compiles it from the source on the build server. The build servers reach the internet only over IPv6, and github.com has no IPv6 address. Portage also builds without network access. So the source and its Go modules are stored in the package buckets first:
+## Your own packages: CloudWatch agent
+
+The agent is not in the Gentoo ebuild repository. `overlay/` contains an ebuild that compiles it from the source on the build server. The build servers reach the internet only over IPv6, and github.com has no IPv6 address. Portage also builds without network access. So the source and its Go modules are stored as distfiles in the package buckets first:
 
 ```bash
 sudo dnf install -y golang
@@ -197,11 +200,13 @@ The clients may only send metrics and logs if `METRIC_NAMESPACE` is set in `sett
 sudo amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/doc/example-ipv6.json
 ```
 
-The example uses the namespace `Gentoo/Clients` and the dual-stack endpoints, because the clients reach the internet only over IPv6. In my tests the build server needed 29 minutes on Arm and 36 minutes on x86 for the release that added the agent. The clients installed it in 10 and 14 seconds.
+The example uses the namespace `Gentoo/Clients` and the dual-stack endpoints, because the clients reach the internet only over IPv6. In my tests the build server needed 29 minutes on arm64 and 36 minutes on amd64 for the release that added the agent. The clients installed it in 10 and 14 seconds.
 
-## x86
+<a id="x86"></a>
 
-A release needs a build server of the same architecture, the worker stops otherwise. `config/amd64-base/` is the target for x86. With two build Regions, `deploy.sh jobs` makes the second one the active Region for x86:
+## amd64
+
+A release needs a build server of the same architecture, the worker stops otherwise. `config/amd64-base/` is the target for amd64 (64-bit x86). With two build Regions, `deploy.sh jobs` makes the second one the active Region for this target:
 
 ```bash
 bash deploy.sh jobs eu-north-1 amd64-base amd64
@@ -211,7 +216,7 @@ bash deploy.sh config amd64-base
 export PRIMARY=eu-north-1            # official-image.sh and ami.sh work in this Region
 bash official-image.sh amd64
 bash ami.sh launch ami-0123456789abcdef0 official      # then prepare, status, image and cleanup
-bash ami.sh copy ami-0fedcba9876543210 us-west-2       # standby for x86
+bash ami.sh copy ami-0fedcba9876543210 us-west-2       # standby for amd64
 unset PRIMARY
 
 bash deploy.sh servers eu-north-1 amd64-base ami-0fedcba9876543210
@@ -219,13 +224,13 @@ bash deploy.sh servers us-west-2 amd64-base ami-0a9b8c7d6e5f43210
 bash deploy.sh build eu-north-1 amd64-base
 ```
 
-My first x86 release took 254 minutes on a `large` instance. A first attempt had been stopped by a real Spot interruption after 32 minutes. An x86 client on a `t3.medium` then updated its 320 packages in 19 minutes without compiling.
+My first amd64 release took 254 minutes on a `large` instance. A first attempt had been stopped by a real Spot interruption after 32 minutes. An amd64 client on a `t3.medium` then updated its 320 packages in 19 minutes without compiling.
 
-Emulation with QEMU is not an option for complete releases. In my test on a `t4g.large`, x86 emulation made the `configure` script of bash 50 times slower and compiling single C files 120 to 161 times slower. Amazon SQS keeps a job reserved for at most 12 hours.
+Emulation with QEMU is not an option for complete releases. In my test on a `t4g.large`, emulating x86-64 made the `configure` script of bash 50 times slower and compiling single C files 120 to 161 times slower. SQS keeps a job reserved for at most 12 hours.
 
 ## Servers outside AWS
 
-This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts Amazon CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
+This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
 
 The animation shows the setup so far, what this part adds, and the way of a requested package:
 
@@ -239,9 +244,11 @@ bash deploy.sh external eu-west-1 us-east-1      # the second Region is optional
 
 `deploy.sh external` uploads the CA certificate to the replica bucket, so the infrastructure stack needs `ADMIN_ARN`. With a second Region, CloudFront reads from its bucket if the first one returns an error or does not answer. The command prints the address of the distribution.
 
+In a new AWS account, CloudFront can refuse the distribution with `Your account must be verified before you can add new CloudFront resources`. Only AWS Support can change this, so open a case before you start. New accounts can also have a low concurrency quota for Lambda. `deploy.sh external` then deploys the function without its limit of two parallel requests.
+
 `EXTERNAL_COUNTRIES` is an example: I allow only the German-speaking countries Germany, Austria and Switzerland (DACH). Enter the countries your servers are in. Without this setting, there is no restriction by country. The certificate is required in both cases.
 
-The server runs Gentoo with the profile and architecture of the build target, and its CPU has to support the compiler options (`-march`) in `config/TARGET/portage/make.conf`. It creates its key itself, the key never leaves the server:
+The server runs Gentoo with the profile and architecture of the build target, and its CPU has to support the `-march` value in `config/TARGET/portage/make.conf`. It creates its key itself, the key never leaves the server:
 
 ```bash
 install -d -m 700 /etc/gentoo-client
@@ -271,7 +278,7 @@ gentoo-request app-misc/tmux                     # a package from config/TARGET/
 bash deploy.sh revoke eu-west-1 SERIAL           # on the machine with the AWS CLI: blocks this certificate
 ```
 
-- `gentoo-client-sync` replaces the binary package sources and the Gentoo repository of the server. After that, Portage installs only packages from your release. Test this on a server that you can restore.
+- `gentoo-client-sync` replaces the binhost configuration (`binrepos.conf`) and the Gentoo ebuild repository of the server. After that, Portage installs only packages from your release. Test this on a server that you can restore.
 - The server needs name resolution and outbound HTTPS (TCP 443) over IPv4 or IPv6. It needs no inbound rule and no AWS credentials.
 - Without a valid certificate CloudFront closes the connection, there is no HTTP status. curl reports `Error in the HTTP2 framing layer` or a timeout: in my tests, it took up to 30 seconds until an invalid certificate was refused.
 - A revoked certificate was refused about one minute after `deploy.sh revoke`.
@@ -283,7 +290,7 @@ I tested this with a server in a VPC of its own in eu-central-1 (`cloudformation
 
 The interface endpoints are billed per hour, also without a running build server: about 30 USD per month and build Region with one Availability Zone. A setup without a standby Region (`SECOND=none`) halves this. Compute, storage, data transfer between Regions, DynamoDB and the optional CloudWatch data are billed in addition.
 
-The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests.
+The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests. The revocation check runs in a CloudFront function that reads a KeyValueStore at every new connection, both are billed per use after their free tier.
 
 ## Clean up
 
@@ -301,15 +308,15 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 
 ## Security
 
-- Never commit the private signing key. `deploy.sh key` stores it in AWS Secrets Manager only and removes the local copy.
+- Never commit the private signing key. `deploy.sh key` stores it in Secrets Manager only and removes the local copy.
 - Whoever can run commands on a build server can sign packages. Restrict the access to Session Manager and Run Command for these instances.
 - Whoever has `external-ca/ca.key` can issue client certificates that CloudFront accepts. Keep the key offline and use this CA for nothing else.
 - A client certificate allows a server to read all releases and to request the packages in `allowed`. It gives no access to AWS. Use one certificate per server, so you can revoke a single one.
-- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source archive of the CloudWatch agent are downloaded over HTTPS without a signature check.
+- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source code of the CloudWatch agent are downloaded over HTTPS without a signature check.
 
 ## Tested
 
-- Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), Arm and x86, including takeover and Spot interruptions.
+- Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), arm64 and amd64, including takeover and Spot interruptions.
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on December 23, 2026). A build was not run in every Region.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Creates the source archives for the CloudWatch agent package in overlay/ and stores them in the package buckets.
+# Creates the distfiles for the CloudWatch agent package in overlay/ and stores them in the package buckets.
 # The build servers reach the internet only over IPv6 and github.com has no IPv6 address. Portage also builds without network access.
 # Usage: sources.sh create | upload
 set -euo pipefail
