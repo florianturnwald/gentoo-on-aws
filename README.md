@@ -233,11 +233,11 @@ export EXTERNAL_COUNTRIES=DE,AT,CH               # optional: CloudFront answers 
 bash deploy.sh external eu-west-1 us-east-1      # the second Region is optional
 ```
 
-`deploy.sh external` uploads the CA certificate to the replica bucket, so the infrastructure stack needs `ADMIN_ARN`. With a second Region, CloudFront reads from its bucket if the first one does not answer. The command prints the address of the distribution.
+`deploy.sh external` uploads the CA certificate to the replica bucket, so the infrastructure stack needs `ADMIN_ARN`. With a second Region, CloudFront reads from its bucket if the first one returns an error or does not answer. The command prints the address of the distribution.
 
 `EXTERNAL_COUNTRIES` is an example: I allow only the German-speaking countries Germany, Austria and Switzerland (DACH). Enter the countries your servers are in. Without this setting, there is no restriction by country. The certificate is required in both cases.
 
-The server runs Gentoo with the profile and architecture of the build target. It creates its key itself, the key never leaves the server:
+The server runs Gentoo with the profile and architecture of the build target, and its CPU has to support the compiler options (`-march`) in `config/TARGET/portage/make.conf`. It creates its key itself, the key never leaves the server:
 
 ```bash
 install -d -m 700 /etc/gentoo-client
@@ -267,8 +267,9 @@ gentoo-request app-misc/tmux                     # a package from config/TARGET/
 bash deploy.sh revoke eu-west-1 SERIAL           # on the machine with the AWS CLI: blocks this certificate
 ```
 
-- The server needs outbound HTTPS (TCP 443) over IPv4 or IPv6, nothing else. It has no AWS credentials.
-- Without a valid certificate CloudFront closes the connection. curl then reports `Error in the HTTP2 framing layer`, there is no HTTP status.
+- `gentoo-client-sync` replaces the binary package sources and the Gentoo repository of the server. After that, Portage installs only packages from your release. Test this on a server that you can restore.
+- The server needs name resolution and outbound HTTPS (TCP 443) over IPv4 or IPv6. It needs no inbound rule and no AWS credentials.
+- Without a valid certificate CloudFront closes the connection, there is no HTTP status. curl reports `Error in the HTTP2 framing layer` or a timeout: in my tests, it took up to 30 seconds until an invalid certificate was refused.
 - A revoked certificate was refused about one minute after `deploy.sh revoke`.
 - With the address `cloudfront.net` CloudFront also accepts TLS 1.0 and 1.1. The scripts ask for TLS 1.2 or higher. A higher minimum on the side of CloudFront needs your own domain name and certificate.
 
