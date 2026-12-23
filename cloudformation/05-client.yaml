@@ -1,0 +1,228 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - client that installs the packages of the build servers from the bucket in its own Region'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Client
+        Parameters:
+          - ImageId
+          - RootDeviceName
+          - InstanceType
+          - VolumeSize
+          - Zone
+          - SsmAccess
+      - Label:
+          default: Packages
+        Parameters:
+          - Target
+          - KeyFingerprint
+          - PublicKey
+      - Label:
+          default: Optional tag for the volume
+        Parameters:
+          - ExtraTagKey
+          - ExtraTagValue
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  ImageId:
+    Description: 'AMI built with ami.sh, copied to this Region'
+    Type: AWS::EC2::Image::Id
+  RootDeviceName:
+    Description: 'Root device name of the AMI'
+    Type: String
+    Default: /dev/xvda
+  InstanceType:
+    Description: 'T4g or T9g for Arm (T9g is not available in every Region), T3 for x86'
+    Type: String
+    Default: t4g.medium
+    AllowedValues:
+      - t4g.small
+      - t4g.medium
+      - t9g.small
+      - t9g.medium
+      - t3.medium
+      - t3.large
+  VolumeSize:
+    Description: 'Root volume in GiB, not smaller than the AMI'
+    Type: Number
+    Default: 30
+    MinValue: 30
+  Zone:
+    Description: 'Private Subnet of the client'
+    Type: String
+    Default: A
+    AllowedValues:
+      - A
+      - B
+  SsmAccess:
+    Description: 'ipv6: through the egress-only internet gateway, endpoint: through interface endpoints of the client Region (billed)'
+    Type: String
+    Default: ipv6
+    AllowedValues:
+      - ipv6
+      - endpoint
+  Target:
+    Description: 'Build target whose packages are installed'
+    Type: String
+    Default: arm64-base
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,30}'
+  KeyFingerprint:
+    Description: 'Fingerprint of the signing key, printed by deploy.sh key'
+    Type: String
+    AllowedPattern: '[0-9A-F]{40}'
+  PublicKey:
+    Description: 'Public signing key, binary export encoded with base64'
+    Type: String
+    AllowedPattern: '[A-Za-z0-9+/=]+'
+  ExtraTagKey:
+    Description: 'Optional additional tag, CloudFormation does not pass stack tags on to the volume'
+    Type: String
+    Default: ''
+  ExtraTagValue:
+    Description: 'Value of the additional tag'
+    Type: String
+    Default: ''
+
+Conditions:
+  SsmOverIpv6: !Equals [!Ref SsmAccess, ipv6]
+  HasExtraTag: !Not [!Equals [!Ref ExtraTagKey, '']]
+
+Resources:
+  ClientLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-client
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - ResourceType: network-interface
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-client
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: CREATED_BY
+              Value: !Ref TagCreatedBy
+            - Key: PURPOSE
+              Value: !Ref TagPurpose
+            - Key: OWNER
+              Value: !Ref TagOwner
+            - Key: Name
+              Value: gentoo-client
+
+  ClientInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !ImportValue Gentoo-Client-Instance-Profile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ClientLaunchTemplate
+        Version: !GetAtt ClientLaunchTemplate.LatestVersionNumber
+      SecurityGroupIds:
+        - !ImportValue Gentoo-SG-Client
+      SubnetId:
+        Fn::ImportValue: !Sub 'Gentoo-Private-Subnet${Zone}'
+      BlockDeviceMappings:
+        - DeviceName: !Ref RootDeviceName
+          Ebs:
+            VolumeSize: !Ref VolumeSize
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #!/bin/bash
+              # The client trusts only the key of your own build servers
+              cat > /etc/gentoo-client.conf <<'CONF'
+              TARGET=${Target}
+              KEY_FPR=${KeyFingerprint}
+              CONF
+              base64 -d > /etc/gentoo-client-key.asc <<'KEY'
+              ${PublicKey}
+              KEY
+              if [ '${DualStack}' = yes ]; then
+              # SSM Agent: use the dual-stack endpoints, the subnets have no IPv4 route to the internet
+              python3 - <<'PY'
+              import json
+              d = "/etc/amazon/ssm/"
+              c = json.load(open(d + "amazon-ssm-agent.json.template"))
+              c.setdefault("Agent", {}).update({"Region": "${AWS::Region}", "UseDualStackEndpoint": True})
+              json.dump(c, open(d + "amazon-ssm-agent.json", "w"), indent=4)
+              PY
+              systemctl restart amazon-ssm-agent
+              fi
+            - DualStack: !If [SsmOverIpv6, 'yes', 'no']
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-client
+
+Outputs:
+  ClientInstance:
+    Description: 'Instance ID for aws ssm start-session'
+    Value: !Ref ClientInstance
+    Export:
+      Name: Gentoo-Client-Instance

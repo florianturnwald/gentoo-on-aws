@@ -1,0 +1,45 @@
+#!/bin/bash
+# Runs on a Gentoo instance and prepares it for the AMI of the build servers and clients.
+# Started by ami.sh through SSM Run Command. The instance is stopped at the end.
+set -euo pipefail
+R=${ROOT_PREFIX:-}                      # only for tests
+here=$(cd "$(dirname "$0")" && pwd)
+export HOME=/root LC_ALL=C.UTF-8
+
+cloud-init status --wait >/dev/null 2>&1 || true      # an official image is still being prepared by scripts/first-boot
+if [ -e /var/log/gentoo-first-boot.log ] && [ ! -e /var/lib/gentoo-first-boot ]; then tail -40 /var/log/gentoo-first-boot.log; exit 1; fi
+
+echo "== AWS CLI"
+# Installed from the Gentoo servers: there is no build server yet that could provide it
+if ! emerge --noreplace --quiet-build=y --color=n app-admin/awscli > "$R/var/log/gentoo-ami-prepare.log" 2>&1; then
+  tail -60 "$R/var/log/gentoo-ami-prepare.log"; exit 1
+fi
+aws --version
+
+echo "== scripts"
+install -m 755 "$here/gentoo-build-worker" "$here/gentoo-client-sync" "$R/usr/local/sbin/"
+bash -n "$R/usr/local/sbin/gentoo-build-worker"
+bash -n "$R/usr/local/sbin/gentoo-client-sync"
+
+echo "== required tools"
+for t in aws python3 gpg curl xz pkill mountpoint emaint gpkg-sign cloud-init growpart; do
+  command -v "$t" >/dev/null || { echo "missing: $t"; exit 1; }
+done
+[ -s "$R/usr/share/openpgp-keys/gentoo-release.asc" ] || { echo "missing: Gentoo release key"; exit 1; }
+
+echo "== name resolution"
+# Without a DHCP lease systemd-resolved asks public DNS servers. They cannot be reached from a private subnet,
+# and cloud-init waited more than two minutes for them at the first boot.
+mkdir -p "$R/etc/systemd/resolved.conf.d"
+printf '[Resolve]\nFallbackDNS=\n' > "$R/etc/systemd/resolved.conf.d/no-fallback.conf"
+
+echo "== clean up"
+rm -rf "$R"/var/cache/distfiles/* "$R"/var/cache/binpkgs/* "$R"/var/tmp/portage/* "$R/var/log/gentoo-ami-prepare.log" "$R/var/log/gentoo-first-boot.log" "$R/var/lib/gentoo-first-boot"
+rm -f "$R"/etc/ssh/ssh_host_* "$R"/root/.bash_history "$R"/var/lib/dhcpcd/*
+cloud-init clean --logs
+truncate -s 0 "$R/etc/machine-id"       # empty: every instance gets its own ID
+
+# Stop the agent only after it has reported the result of this command
+systemd-run --quiet --on-active=30 --timer-property=AccuracySec=1s /bin/bash -c \
+  "systemctl stop amazon-ssm-agent; rm -rf $R/var/lib/amazon/ssm/i-* $R/var/lib/amazon/ssm/Vault $R/var/log/amazon/ssm/* $here; journalctl --rotate; journalctl --vacuum-time=1s; systemctl poweroff"
+echo "Ready. The instance stops in 30 seconds."

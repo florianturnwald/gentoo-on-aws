@@ -1,0 +1,3 @@
+# Packaged, but not installed in the build environment
+sys-kernel/gentoo-kernel-bin
+virtual/dist-kernel

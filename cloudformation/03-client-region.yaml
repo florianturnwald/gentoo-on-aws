@@ -1,0 +1,615 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - infrastructure of a client Region: VPC, endpoints, replica bucket and instance profile'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Region
+        Parameters:
+          - ClientRegion
+      - Label:
+          default: Network
+        Parameters:
+          - VpcCidr
+          - PrivateACidr
+          - PrivateBCidr
+          - SsmAccess
+          - EndpointZones
+      - Label:
+          default: Access
+        Parameters:
+          - AdminPrincipalArn
+          - MetricNamespace
+          - LogRetentionDays
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+      ClientRegion:
+        default: Client Region
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  ClientRegion:
+    Description: 'Region of this stack. It has to be the Region in which the stack is created.'
+    Type: String
+    AllowedValues:
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  VpcCidr:
+    Description: 'VPC Cidr e.g. 10.60.0.0/20'
+    Type: String
+    Default: 10.60.0.0/20
+  PrivateACidr:
+    Description: 'Private A Cidr e.g. 10.60.0.0/24'
+    Type: String
+    Default: 10.60.0.0/24
+  PrivateBCidr:
+    Description: 'Private B Cidr e.g. 10.60.1.0/24'
+    Type: String
+    Default: 10.60.1.0/24
+  SsmAccess:
+    Description: 'ipv6: Session Manager through the egress-only internet gateway, endpoint: through interface endpoints (billed)'
+    Type: String
+    Default: ipv6
+    AllowedValues:
+      - ipv6
+      - endpoint
+  EndpointZones:
+    Description: 'Number of Availability Zones with interface endpoints. Each endpoint is billed per zone and hour.'
+    Type: String
+    Default: '1'
+    AllowedValues:
+      - '1'
+      - '2'
+  AdminPrincipalArn:
+    Description: 'Optional IAM role or user ARN that may access the data from outside the VPC, e.g. to upload the configuration'
+    Type: String
+    Default: ''
+  MetricNamespace:
+    Description: 'Optional CloudWatch namespace, e.g. Gentoo/Clients. The clients may then send metrics to it and logs to /gentoo/clients (billed).'
+    Type: String
+    Default: ''
+  LogRetentionDays:
+    Description: 'Days until CloudWatch Logs deletes the logs of the clients'
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+
+Conditions:
+  HasSsmEndpoints: !Equals [!Ref SsmAccess, endpoint]
+  TwoEndpointZones: !Equals [!Ref EndpointZones, '2']
+  HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, '']]
+  HasMonitoring: !Not [!Equals [!Ref MetricNamespace, '']]
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      CidrBlock: !Ref VpcCidr
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpc
+
+  VPCIpv6Cidr:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6Cidr
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PrivateACidr
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 2, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private-a
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6Cidr
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PrivateBCidr
+      Ipv6CidrBlock: !Select [1, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 2, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private-b
+
+  EgressOnlyInternetGateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-eigw
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private
+
+  PrivateIpv6Route:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    DependsOn:
+      - PrivateSubnetARouteTableAssociation
+      - PrivateSubnetBRouteTableAssociation
+    Properties:
+      VpcEndpointType: Gateway
+      IpAddressType: dualstack
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcId: !Ref VPC
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-s3
+
+  DynamoDBGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Gateway
+      # wrong Region: this name does not exist there and the stack is rolled back
+      ServiceName: !Sub 'com.amazonaws.${ClientRegion}.dynamodb'
+      VpcId: !Ref VPC
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-dynamodb
+
+  SGInterfaceEndpoints:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasSsmEndpoints
+    Properties:
+      GroupDescription: Allow HTTPS to the interface endpoints from the VPC CIDR
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: HTTPS from the VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce
+
+  InterfaceVPCESSM:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-ssm
+
+  InterfaceVPCESSMMessages:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-ssmmessages
+
+  ReplicaBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: DynamoDBGatewayEndpoint
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'gentoo-packages-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-packages-replica
+
+  ReplicaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReplicaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadReleasesFromTheVpc
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub '${ReplicaBucket.Arn}/releases/*'
+            Condition:
+              StringEquals:
+                'aws:SourceVpc': !Ref VPC
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+          - Sid: DenyDataAccessFromOutsideTheVpc
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 's3:GetObject*'
+              - 's3:PutObject*'
+              - 's3:DeleteObject*'
+              - 's3:ListBucket*'
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                'aws:SourceVpc': !Ref VPC
+              ArnNotLike:
+                'aws:PrincipalArn':
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-replication/*'
+                  - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              BoolIfExists:
+                'aws:PrincipalIsAWSService': 'false'
+
+  ClientRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: read-packages
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadCurrentRelease
+                Effect: Allow
+                Action:
+                  - 'dynamodb:GetItem'
+                  - 'dynamodb:Query'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+              - Sid: RequestBuild
+                Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringLike':
+                    'dynamodb:LeadingKeys': ['request#*']
+                  'Null':
+                    'dynamodb:LeadingKeys': 'false'
+        - !If
+          - HasMonitoring
+          - PolicyName: send-metrics-and-logs
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: SendMetrics
+                  Effect: Allow
+                  Action: 'cloudwatch:PutMetricData'
+                  Resource: '*'
+                  Condition:
+                    StringEquals:
+                      'cloudwatch:namespace': !Ref MetricNamespace
+                - Sid: SendLogs
+                  Effect: Allow
+                  Action:
+                    - 'logs:CreateLogStream'
+                    - 'logs:DescribeLogStreams'
+                    - 'logs:PutLogEvents'
+                  Resource: !GetAtt ClientLogGroup.Arn
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-client
+
+  ClientLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasMonitoring
+    Properties:
+      LogGroupName: /gentoo/clients
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-clients
+
+  ClientInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ClientRole
+
+  SGClient:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo client, no inbound rules
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to the VPC endpoints, there is no IPv4 route to the internet
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIpv6: '::/0'
+          Description: HTTPS for Gentoo downloads over IPv6
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIpv6: '::/0'
+          Description: HTTP for Gentoo mirrors over IPv6
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-client
+
+Outputs:
+  VPC:
+    Description: 'The Gentoo VPC'
+    Value: !Ref VPC
+    Export:
+      Name: Gentoo-VPC
+  VpcCidr:
+    Description: 'The IPv4 Cidr of the VPC'
+    Value: !GetAtt VPC.CidrBlock
+    Export:
+      Name: Gentoo-VPC-Cidr
+  VpcIpv6Cidr:
+    Description: 'The IPv6 Cidr of the VPC'
+    Value: !Select [0, !GetAtt VPC.Ipv6CidrBlocks]
+    Export:
+      Name: Gentoo-VPC-Ipv6Cidr
+  PrivateRouteTable:
+    Description: 'The private VPC RouteTable'
+    Value: !Ref PrivateRouteTable
+    Export:
+      Name: Gentoo-Private-RT
+  PrivateSubnetA:
+    Description: 'The private Subnet in AZ a'
+    Value: !Ref PrivateSubnetA
+    Export:
+      Name: Gentoo-Private-SubnetA
+  PrivateSubnetB:
+    Description: 'The private Subnet in AZ b'
+    Value: !Ref PrivateSubnetB
+    Export:
+      Name: Gentoo-Private-SubnetB
+  EgressOnlyInternetGateway:
+    Description: 'The egress-only internet gateway for IPv6'
+    Value: !Ref EgressOnlyInternetGateway
+    Export:
+      Name: Gentoo-Egress-Only-IGW
+  S3GatewayEndpoint:
+    Description: 'The S3 gateway endpoint'
+    Value: !Ref S3GatewayEndpoint
+    Export:
+      Name: Gentoo-VPCE-S3
+  DynamoDBGatewayEndpoint:
+    Description: 'The DynamoDB gateway endpoint'
+    Value: !Ref DynamoDBGatewayEndpoint
+    Export:
+      Name: Gentoo-VPCE-DynamoDB
+  SGInterfaceEndpoints:
+    Condition: HasSsmEndpoints
+    Description: 'The Security Group of the interface endpoints'
+    Value: !Ref SGInterfaceEndpoints
+    Export:
+      Name: Gentoo-SG-VPCE
+  SGClient:
+    Description: 'The Security Group of the clients'
+    Value: !Ref SGClient
+    Export:
+      Name: Gentoo-SG-Client
+  ReplicaBucket:
+    Description: 'The replica of the package bucket'
+    Value: !Ref ReplicaBucket
+    Export:
+      Name: Gentoo-Package-Bucket
+  ReplicaBucketArn:
+    Description: 'The ARN of the replica bucket'
+    Value: !GetAtt ReplicaBucket.Arn
+    Export:
+      Name: Gentoo-Package-Bucket-Arn
+  ClientRoleArn:
+    Description: 'The IAM role of the clients'
+    Value: !GetAtt ClientRole.Arn
+    Export:
+      Name: Gentoo-Client-Role-Arn
+  ClientInstanceProfile:
+    Description: 'The instance profile of the clients'
+    Value: !Ref ClientInstanceProfile
+    Export:
+      Name: Gentoo-Client-Instance-Profile

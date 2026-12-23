@@ -1,0 +1,104 @@
+#!/bin/bash
+# Binds a Gentoo client to the packages and the repository snapshot of your own build servers.
+# Needs /etc/gentoo-client.conf with TARGET and KEY_FPR, and the public key in /etc/gentoo-client-key.asc.
+# Usage: gentoo-client-sync, then for example: emerge -avuDN @world
+set -euo pipefail
+
+R=${ROOT_PREFIX:-}                      # only for tests
+. "$R/etc/gentoo-client.conf"
+: "${TARGET:?}" "${KEY_FPR:?}"
+GPGHOME="$R/etc/portage/gnupg"
+REPOS="$R/var/db/repos"
+STATE="$R/var/lib/gentoo-client"
+die() { echo "gentoo-client-sync: $*" >&2; exit 1; }
+# prints the HTTP status, a file that does not exist gives 403 or 404
+status() { curl -sS --retry 3 --proto '=https,http' -o "$2" -w '%{http_code}' "$BASE/$1"; }
+get() { curl -fsS --retry 3 --proto '=https,http' -o "$2" "$BASE/$1" || die "download failed: $1"; }
+
+if [ -z "${BASE:-}" ]; then
+  imds=http://169.254.169.254/latest
+  token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' $imds/api/token)
+  doc=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" $imds/dynamic/instance-identity/document)
+  region=$(sed -n 's/.*"region" *: *"\([^"]*\)".*/\1/p' <<<"$doc")
+  account=$(sed -n 's/.*"accountId" *: *"\([^"]*\)".*/\1/p' <<<"$doc")
+  BASE="https://gentoo-packages-$account-$region.s3.$region.amazonaws.com/releases/$TARGET"
+fi
+
+mkdir -p "$STATE" "$R/etc/portage/binrepos.conf" "$R/etc/portage/repos.conf" "$R/var/db/repos"
+tmp=$(mktemp -d "$R/var/db/repos/.sync.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+
+# 1. Keyring that contains only your own signing key
+if [ "$(cat "$STATE/key" 2>/dev/null)" != "$KEY_FPR" ]; then
+  mkdir -m 700 "$tmp/gnupg"
+  gpg --homedir "$tmp/gnupg" --batch --quiet --import "$R/etc/gentoo-client-key.asc"
+  gpg --homedir "$tmp/gnupg" --batch --with-colons --list-keys "$KEY_FPR" >/dev/null 2>&1 \
+    || die "the key file does not contain $KEY_FPR"
+  echo "$KEY_FPR:6:" | gpg --homedir "$tmp/gnupg" --batch --quiet --import-ownertrust
+  gpg --homedir "$tmp/gnupg" --batch --quiet --check-trustdb      # Portage runs gpg with --no-auto-check-trustdb
+  gpgconf --homedir "$tmp/gnupg" --kill all 2>/dev/null || true
+  chmod 755 "$tmp/gnupg"; find "$tmp/gnupg" -type f -exec chmod 644 {} +
+  rm -rf "$GPGHOME"; mv "$tmp/gnupg" "$GPGHOME"
+  echo "$KEY_FPR" > "$STATE/key"
+fi
+
+# 2. Current release and the repository snapshot that belongs to it
+get CURRENT "$tmp/current"
+build=$(head -n1 "$tmp/current")
+[[ $build =~ ^[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+$ ]] || die "invalid build ID in CURRENT"
+unpack() { # NAME REPOSITORY, checks the signature and replaces the repository
+  gpg --homedir "$GPGHOME" --batch --status-fd 3 --verify "$tmp/$1.asc" "$tmp/$1" 3>"$tmp/status" 2>/dev/null \
+    || die "bad signature on $1"
+  grep -Eq "^\[GNUPG:\] VALIDSIG .*$KEY_FPR\$" "$tmp/status" || die "$1 is not signed by $KEY_FPR"
+  mkdir "$tmp/new.$2"; tar -xJf "$tmp/$1" -C "$tmp/new.$2"
+  [ "$(cat "$tmp/new.$2/profiles/repo_name")" = "$2" ] || die "$1 is not the repository $2"
+  chmod 755 "$tmp/new.$2"
+}
+if [ "$(cat "$STATE/build" 2>/dev/null)" != "$build" ]; then
+  get "$build/repo.tar.xz" "$tmp/repo.tar.xz"
+  get "$build/repo.tar.xz.asc" "$tmp/repo.tar.xz.asc"
+  unpack repo.tar.xz gentoo
+  # your own ebuilds, not every release has them
+  code=$(status "$build/overlay.tar.xz" "$tmp/overlay.tar.xz") || die "download failed: overlay.tar.xz"
+  case $code in
+    200) get "$build/overlay.tar.xz.asc" "$tmp/overlay.tar.xz.asc"; unpack overlay.tar.xz own ;;
+    403|404) ;;
+    *) die "download failed: overlay.tar.xz (HTTP $code)" ;;
+  esac
+  for r in gentoo own; do
+    if [ -e "$REPOS/$r" ]; then mv "$REPOS/$r" "$tmp/old.$r"; fi
+    if [ -d "$tmp/new.$r" ]; then mv "$tmp/new.$r" "$REPOS/$r"; fi
+  done
+fi
+
+# 3. Portage: your build server is the only package source, nothing is compiled here
+rm -f "$R"/etc/portage/binrepos.conf/*.conf
+cat > "$R/etc/portage/binrepos.conf/own.conf" <<CONF
+[own]
+priority = 9999
+sync-uri = $BASE/$build/packages
+verify-signature = true
+CONF
+rm -f "$R"/etc/portage/repos.conf/gentoo.conf
+cat > "$R/etc/portage/repos.conf/gentoo.conf" <<CONF
+[DEFAULT]
+main-repo = gentoo
+
+[gentoo]
+location = /var/db/repos/gentoo
+auto-sync = no
+CONF
+rm -f "$R"/etc/portage/repos.conf/own.conf
+if [ -d "$REPOS/own" ]; then
+  printf '[own]\nlocation = /var/db/repos/own\nauto-sync = no\n' > "$R/etc/portage/repos.conf/own.conf"
+fi
+sed -i '/^# BEGIN gentoo-client/,/^# END gentoo-client/d' "$R/etc/portage/make.conf"
+cat >> "$R/etc/portage/make.conf" <<'CONF'
+# BEGIN gentoo-client (managed by gentoo-client-sync)
+FEATURES="${FEATURES} getbinpkg binpkg-request-signature"
+EMERGE_DEFAULT_OPTS="${EMERGE_DEFAULT_OPTS} --getbinpkgonly --with-bdeps=n"
+PORTAGE_TRUST_HELPER="true"
+GENTOO_MIRRORS=""
+# END gentoo-client
+CONF
+echo "$build" > "$STATE/build"
+echo "Release $build is active."

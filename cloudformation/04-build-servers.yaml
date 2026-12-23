@@ -1,0 +1,403 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - build servers of one target: launch template and Auto Scaling group that starts a server only while a job is waiting'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Build target
+        Parameters:
+          - Target
+          - Architecture
+      - Label:
+          default: Build server
+        Parameters:
+          - ImageId
+          - RootDeviceName
+          - VolumeSize
+          - VCpuCount
+          - MinMemoryMiB
+          - AllowedInstanceTypes
+          - BurstableInstances
+          - CpuCredits
+          - PurchaseOption
+          - SpotMaxPrice
+      - Label:
+          default: Optional tag for instances and volumes
+        Parameters:
+          - ExtraTagKey
+          - ExtraTagValue
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  Target:
+    Description: 'Build target, the stack from 02-build-jobs.yaml must exist in this Region'
+    Type: String
+    Default: arm64-base
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,30}'
+  Architecture:
+    Description: 'CPU architecture of the build target'
+    Type: String
+    Default: arm64
+    AllowedValues:
+      - arm64
+      - amd64
+  ImageId:
+    Description: 'AMI built with ami.sh, matching the architecture'
+    Type: AWS::EC2::Image::Id
+  RootDeviceName:
+    Description: 'Root device name of the AMI'
+    Type: String
+    Default: /dev/xvda
+  VolumeSize:
+    Description: 'Root volume in GiB, used for sources and build directories'
+    Type: Number
+    Default: 100
+    MinValue: 40
+  VCpuCount:
+    Description: 'vCPUs of the build server'
+    Type: Number
+    Default: 2
+  MinMemoryMiB:
+    Description: 'Minimum memory in MiB, at least 4 GiB per vCPU for large packages and parallel compiler jobs'
+    Type: Number
+    Default: 8192
+  AllowedInstanceTypes:
+    Description: 'Instance types, comma separated. Only size large, larger ones cost more per hour.'
+    Type: CommaDelimitedList
+    Default: 'm6g.large,m7g.large,m8g.large'
+  BurstableInstances:
+    Description: 'Allow T instances'
+    Type: String
+    Default: excluded
+    AllowedValues:
+      - excluded
+      - included
+      - required
+  CpuCredits:
+    Description: 'T instances only. unlimited: full speed, surplus credits are billed. standard: no extra charge, but slowed down to the baseline.'
+    Type: String
+    Default: unlimited
+    AllowedValues:
+      - unlimited
+      - standard
+  PurchaseOption:
+    Description: 'spot or on-demand'
+    Type: String
+    Default: spot
+    AllowedValues:
+      - spot
+      - on-demand
+  SpotMaxPrice:
+    Description: 'Upper limit in USD per hour, empty: up to the On-Demand price'
+    Type: String
+    Default: '0.05'
+  ExtraTagKey:
+    Description: 'Optional additional tag, CloudFormation does not pass stack tags on to instances and volumes'
+    Type: String
+    Default: ''
+  ExtraTagValue:
+    Description: 'Value of the additional tag'
+    Type: String
+    Default: ''
+
+Conditions:
+  IsArm64: !Equals [!Ref Architecture, arm64]
+  UseSpot: !Equals [!Ref PurchaseOption, spot]
+  AllowsBurstable: !Not [!Equals [!Ref BurstableInstances, excluded]]
+  HasMaxPrice: !Not [!Equals [!Ref SpotMaxPrice, '']]
+  HasExtraTag: !Not [!Equals [!Ref ExtraTagKey, '']]
+
+Resources:
+  BuildLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        IamInstanceProfile:
+          Arn:
+            Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Instance-Profile-Arn'
+        SecurityGroupIds:
+          - !ImportValue Gentoo-SG-Build
+        InstanceInitiatedShutdownBehavior: terminate
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                # The build worker is part of the AMI and configured here
+                cat > /etc/gentoo-build.conf <<CONF
+                TARGET=${Target}
+                BUCKET=${Bucket}
+                QUEUE_URL=${QueueUrl}
+                SECRET_ID=gentoo/binpkg-signing-key
+                TABLE=gentoo-builds
+                AWS_DEFAULT_REGION=${AWS::Region}
+                CONF
+                cat > /etc/systemd/system/gentoo-build-worker.service <<'UNIT'
+                [Unit]
+                Description=Gentoo build worker
+                Wants=network-online.target
+                After=network-online.target
+                [Service]
+                ExecStart=/usr/local/sbin/gentoo-build-worker
+                Restart=always
+                RestartSec=30
+                [Install]
+                WantedBy=multi-user.target
+                UNIT
+                systemctl daemon-reload
+                systemctl enable --now --no-block gentoo-build-worker.service
+              - Bucket: !ImportValue Gentoo-Package-Bucket
+                QueueUrl:
+                  Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue'
+        CreditSpecification: !If
+          - AllowsBurstable
+          - CpuCredits: !Ref CpuCredits
+          - !Ref AWS::NoValue
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        BlockDeviceMappings:
+          - DeviceName: !Ref RootDeviceName
+            Ebs:
+              VolumeSize: !Ref VolumeSize
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-build
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - ResourceType: volume
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-build
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - ResourceType: network-interface
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-build
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: CREATED_BY
+              Value: !Ref TagCreatedBy
+            - Key: PURPOSE
+              Value: !Ref TagPurpose
+            - Key: OWNER
+              Value: !Ref TagOwner
+            - Key: Name
+              Value: gentoo-build
+
+  BuildAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub 'gentoo-build-${Target}'
+      MinSize: '0'
+      MaxSize: '1'
+      MaxInstanceLifetime: 604800
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandBaseCapacity: 0
+          OnDemandPercentageAboveBaseCapacity: !If [UseSpot, 0, 100]
+          OnDemandAllocationStrategy: lowest-price
+          SpotAllocationStrategy: price-capacity-optimized
+          SpotMaxPrice: !If [HasMaxPrice, !Ref SpotMaxPrice, !Ref AWS::NoValue]
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref BuildLaunchTemplate
+            Version: !GetAtt BuildLaunchTemplate.LatestVersionNumber
+          Overrides:
+            - InstanceRequirements:
+                VCpuCount:
+                  Min: !Ref VCpuCount
+                  Max: !Ref VCpuCount
+                MemoryMiB:
+                  Min: !Ref MinMemoryMiB
+                CpuManufacturers: !If [IsArm64, [amazon-web-services], [intel, amd]]
+                InstanceGenerations: [current]
+                AllowedInstanceTypes: !Ref AllowedInstanceTypes
+                BurstablePerformance: !Ref BurstableInstances
+                BareMetal: excluded
+                AcceleratorCount:
+                  Max: 0
+      VPCZoneIdentifier:
+        - !ImportValue Gentoo-Private-SubnetA
+        - !ImportValue Gentoo-Private-SubnetB
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+          PropagateAtLaunch: true
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+          PropagateAtLaunch: true
+        - Key: OWNER
+          Value: !Ref TagOwner
+          PropagateAtLaunch: true
+        - Key: Name
+          Value: gentoo-build
+          PropagateAtLaunch: true
+
+  ScaleOutPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref BuildAutoScalingGroup
+      PolicyType: SimpleScaling
+      AdjustmentType: ExactCapacity
+      ScalingAdjustment: 1
+      Cooldown: '300'
+
+  ScaleInPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref BuildAutoScalingGroup
+      PolicyType: SimpleScaling
+      AdjustmentType: ExactCapacity
+      ScalingAdjustment: 0
+      Cooldown: '300'
+
+  JobWaitingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A build job is waiting, start the build server
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value:
+            Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue-Name'
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ScaleOutPolicy
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-job-waiting
+
+  QueueEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No build job is waiting or in progress, stop the build server
+      Metrics:
+        - Id: jobs
+          Label: Jobs waiting or in progress
+          Expression: visible + inflight
+        - Id: visible
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SQS
+              MetricName: ApproximateNumberOfMessagesVisible
+              Dimensions:
+                - Name: QueueName
+                  Value:
+                    Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue-Name'
+            Period: 60
+            Stat: Maximum
+        - Id: inflight
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SQS
+              MetricName: ApproximateNumberOfMessagesNotVisible
+              Dimensions:
+                - Name: QueueName
+                  Value:
+                    Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue-Name'
+            Period: 60
+            Stat: Maximum
+      EvaluationPeriods: 15
+      Threshold: 0
+      ComparisonOperator: LessThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Ref ScaleInPolicy
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-queue-empty
+
+Outputs:
+  BuildAutoScalingGroup:
+    Description: 'The Auto Scaling group of the build servers'
+    Value: !Ref BuildAutoScalingGroup
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-ASG'
+  BuildLaunchTemplate:
+    Description: 'The launch template of the build servers'
+    Value: !Ref BuildLaunchTemplate
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Launch-Template'

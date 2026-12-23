@@ -1,0 +1,907 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - build jobs of one target: queue, schedule, client requests, health check and role of the build server'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Build target
+        Parameters:
+          - Target
+          - Architecture
+      - Label:
+          default: Regions
+        Parameters:
+          - ActiveRegion
+          - StandbyRegion
+          - TakeoverAfterSeconds
+      - Label:
+          default: Jobs
+        Parameters:
+          - ScheduleExpression
+          - ScheduleState
+          - BuildTableStreamArn
+      - Label:
+          default: Access and alarms
+        Parameters:
+          - AdminPrincipalArn
+          - AlarmEmail
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+      ActiveRegion:
+        default: Active build Region
+      StandbyRegion:
+        default: Standby build Region
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  Target:
+    Description: 'Build target, a combination of architecture and profile. Each target is active in exactly one Region.'
+    Type: String
+    Default: arm64-base
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,30}'
+  Architecture:
+    Description: 'CPU architecture of the build target'
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, amd64]
+  ActiveRegion:
+    Description: 'Region that builds this target in normal operation'
+    Type: String
+    AllowedValues:
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  StandbyRegion:
+    Description: 'Region that takes over if the active one sends no heartbeat. Deploy the stack in both Regions.'
+    Type: String
+    AllowedValues:
+      - none
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  TakeoverAfterSeconds:
+    Description: 'Take over when the heartbeat of the other Region is older than this'
+    Type: Number
+    Default: 1800
+    MinValue: 900
+  ScheduleExpression:
+    Description: 'When a build job is sent to the queue (UTC)'
+    Type: String
+    Default: cron(0 2 ? * MON *)
+  ScheduleState:
+    Description: 'Weekly build in the Region that owns the target. Keep DISABLED until the build worker is part of the AMI.'
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+  BuildTableStreamArn:
+    Description: 'Stream ARN of the table gentoo-builds in this Region. Leave empty to build on schedule only.'
+    Type: String
+    Default: ''
+  AdminPrincipalArn:
+    Description: 'Optional IAM role or user ARN that may access the data from outside the VPC, e.g. to upload the configuration'
+    Type: String
+    Default: ''
+  AlarmEmail:
+    Description: 'Optional e-mail address for failed build jobs'
+    Type: String
+    Default: ''
+
+Rules:
+  DifferentRegions:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ActiveRegion, !Ref StandbyRegion]]
+        AssertDescription: 'ActiveRegion and StandbyRegion must be different'
+
+Conditions:
+  IsActiveRegion: !Equals [!Ref AWS::Region, !Ref ActiveRegion]
+  AcceptsRequests: !Not [!Equals [!Ref BuildTableStreamArn, '']]
+  HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, '']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  BuildDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'gentoo-build-${Target}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-dlq
+
+  BuildQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'gentoo-build-${Target}'
+      VisibilityTimeout: 900      # extended by the build server every five minutes
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt BuildDeadLetterQueue.Arn
+        maxReceiveCount: 4
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-queue
+
+  BuildDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref BuildDeadLetterQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyDataAccessFromOutsideTheVpc      # Amazon SQS itself moves the failed jobs here
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 'sqs:ReceiveMessage'
+              - 'sqs:DeleteMessage'
+              - 'sqs:ChangeMessageVisibility'
+              - 'sqs:PurgeQueue'
+              - 'sqs:StartMessageMoveTask'
+            Resource: !GetAtt BuildDeadLetterQueue.Arn
+            Condition:
+              StringNotEquals:
+                'aws:SourceVpc': !ImportValue Gentoo-VPC
+              ArnNotEquals:
+                'aws:PrincipalArn':
+                  - !If [HasAdmin, !Ref AdminPrincipalArn, !GetAtt HealthCheckRole.Arn]
+
+  BuildQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref BuildQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyDataAccessFromOutsideTheVpc
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 'sqs:SendMessage'
+              - 'sqs:ReceiveMessage'
+              - 'sqs:DeleteMessage'
+              - 'sqs:ChangeMessageVisibility'
+              - 'sqs:PurgeQueue'
+            Resource: !GetAtt BuildQueue.Arn
+            Condition:
+              StringNotEquals:
+                'aws:SourceVpc': !ImportValue Gentoo-VPC
+              ArnNotEquals:
+                'aws:PrincipalArn':
+                  - !GetAtt SchedulerRole.Arn
+                  - !GetAtt HealthCheckRole.Arn
+                  - !If [AcceptsRequests, !GetAtt RequestPipeRole.Arn, !Ref AWS::NoValue]
+                  - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: gentoo-build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListPackageBucket
+                Effect: Allow
+                Action: 's3:ListBucket'
+                Resource: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: ReadPackagesAndSources
+                Effect: Allow
+                Action: 's3:GetObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/releases/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+                  - Fn::Sub:
+                      - '${BucketArn}/distfiles/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: WritePackagesAndLogs
+                Effect: Allow
+                Action: 's3:PutObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/releases/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+                  - Fn::Sub:
+                      - '${BucketArn}/logs/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: ReadTargetConfiguration
+                Effect: Allow
+                Action: 's3:GetObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/config/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: RememberRequestedPackages
+                Effect: Allow
+                Action: 's3:PutObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/config/${Target}/requested'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: KeepUnfinishedBuilds
+                Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:PutObject'
+                  - 's3:DeleteObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/work/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: ArchiveSources
+                Effect: Allow
+                Action: 's3:PutObject'
+                Resource:
+                  Fn::Sub:
+                    - '${BucketArn}/distfiles/*'
+                    - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: ReadSigningKey
+                Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:gentoo/binpkg-signing-key-??????'
+              - Sid: WriteBuildState
+                Effect: Allow
+                Action:
+                  - 'dynamodb:GetItem'
+                  - 'dynamodb:Query'
+                  - 'dynamodb:PutItem'
+                  - 'dynamodb:UpdateItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Ref Target]
+              - Sid: ReadOwnerOfTheTarget
+                Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'owner#${Target}']
+              - Sid: ProcessBuildJobs
+                Effect: Allow
+                Action:
+                  - 'sqs:ReceiveMessage'
+                  - 'sqs:DeleteMessage'
+                  - 'sqs:ChangeMessageVisibility'
+                  - 'sqs:GetQueueAttributes'
+                  - 'sqs:GetQueueUrl'
+                Resource: !GetAtt BuildQueue.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build
+
+  BuildInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref BuildRole
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-alarms
+
+  JobFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A build job failed and was moved to the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt BuildDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-job-failed
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: send-build-job
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'sqs:SendMessage'
+                Resource: !GetAtt BuildQueue.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-scheduler
+
+  BuildSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub 'gentoo-build-${Target}'
+      Description: !Sub 'Sends a Gentoo build job for ${Target}'
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      State: DISABLED      # switched by the health check in the Region that owns the target
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt BuildQueue.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"target":"${Target}","architecture":"${Architecture}","set":"@world"}'
+
+  RequestPipeRole:
+    Type: AWS::IAM::Role
+    Condition: AcceptsRequests
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pipes.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: forward-build-requests
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'dynamodb:DescribeStream'
+                  - 'dynamodb:GetRecords'
+                  - 'dynamodb:GetShardIterator'
+                Resource: !Ref BuildTableStreamArn
+              - Effect: Allow
+                Action: 'dynamodb:ListStreams'
+                Resource: '*'
+              - Effect: Allow
+                Action: 'sqs:SendMessage'
+                Resource: !GetAtt BuildQueue.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build-requests
+
+  RequestPipe:
+    Type: AWS::Pipes::Pipe
+    Condition: AcceptsRequests
+    Properties:
+      DesiredState: STOPPED      # switched by the health check in the Region that owns the target
+      Name: !Sub 'gentoo-build-requests-${Target}'
+      Description: !Sub 'Forwards build requests of the clients for ${Target} from the global table to the queue'
+      RoleArn: !GetAtt RequestPipeRole.Arn
+      Source: !Ref BuildTableStreamArn
+      SourceParameters:
+        DynamoDBStreamParameters:
+          StartingPosition: TRIM_HORIZON
+          BatchSize: 1
+          MaximumRetryAttempts: 3
+        FilterCriteria:
+          Filters:
+            - Pattern: !Sub '{"eventName":["INSERT"],"dynamodb":{"Keys":{"target":{"S":["request#${Target}"]}}}}'
+      Target: !GetAtt BuildQueue.Arn
+      TargetParameters:
+        InputTemplate: !Sub '{"target":"${Target}","architecture":"${Architecture}","package":"<$.dynamodb.NewImage.package.S>","request":"<$.dynamodb.NewImage.item.S>"}'
+      Tags:
+        CREATED_BY: !Ref TagCreatedBy
+        PURPOSE: !Ref TagPurpose
+        OWNER: !Ref TagOwner
+
+  HeartbeatRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /gentoo-health/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: heartbeat
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'health#${Target}']
+              - Effect: Allow
+                Action: 'lambda:InvokeFunction'
+                Resource: !GetAtt HealthCheckFunction.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-health
+
+  HealthCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /gentoo-health/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: health-check
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'health#${Target}', !Sub 'owner#${Target}']
+              - Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'owner#${Target}']
+              - Effect: Allow
+                Action:
+                  - 'pipes:DescribePipe'
+                  - 'pipes:StartPipe'
+                  - 'pipes:StopPipe'
+                Resource: !Sub 'arn:${AWS::Partition}:pipes:${AWS::Region}:${AWS::AccountId}:pipe/gentoo-build-requests-${Target}'
+              - Effect: Allow
+                Action:
+                  - 'scheduler:GetSchedule'
+                  - 'scheduler:UpdateSchedule'
+                Resource: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/gentoo-build-${Target}'
+              - Effect: Allow
+                Action: 'iam:PassRole'
+                Resource: !GetAtt SchedulerRole.Arn
+                Condition:
+                  StringEquals:
+                    'iam:PassedToService': scheduler.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - 'sqs:GetQueueAttributes'
+                  - 'sqs:SendMessage'
+                Resource: !GetAtt BuildQueue.Arn
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: !Sub '${HealthCheckLogs.Arn}'
+              - !If
+                - HasAlarmEmail
+                - Effect: Allow
+                  Action: 'sns:Publish'
+                  Resource: !Ref AlarmTopic
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-health
+
+  HealthCheckLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/gentoo-health-${Target}'
+      RetentionInDays: 30
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-health
+
+  HealthCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: HealthCheckLogs
+    Properties:
+      FunctionName: !Sub 'gentoo-health-${Target}'
+      Description: !Sub 'Checks the other build Region and takes over ${Target} if it is not available'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt HealthCheckRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      Environment:
+        Variables:
+          TARGET: !Ref Target
+          ARCH: !Ref Architecture
+          HOME_REGION: !Ref ActiveRegion
+          PEER_REGION: !If [IsActiveRegion, !Ref StandbyRegion, !Ref ActiveRegion]
+          MAX_AGE: !Ref TakeoverAfterSeconds
+          JOBS: !Ref ScheduleState
+          SCHEDULE: !Ref BuildSchedule
+          PIPE: !If [AcceptsRequests, !Ref RequestPipe, '']
+          QUEUE_URL: !Ref BuildQueue
+          TOPIC: !If [HasAlarmEmail, !Ref AlarmTopic, '']
+      Code:
+        ZipFile: |
+          import json, os, time, calendar, boto3
+          E = os.environ
+          T, ME, PEER = E["TARGET"], E["AWS_REGION"], E["PEER_REGION"]
+          table = boto3.resource("dynamodb").Table("gentoo-builds")
+          pipes, scheduler, sqs = boto3.client("pipes"), boto3.client("scheduler"), boto3.client("sqs")
+
+          def get(key, item):
+              return table.get_item(Key={"target": key, "item": item}).get("Item", {})
+
+          def set_owner(reason):
+              now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              table.put_item(Item={"target": "owner#" + T, "item": "region", "region": ME, "since": now, "reason": reason})
+
+          def follow(active):  # pipe and schedule run only in the Region that owns the target
+              if E["PIPE"]:
+                  state = pipes.describe_pipe(Name=E["PIPE"])["DesiredState"]
+                  if active and state == "STOPPED":
+                      pipes.start_pipe(Name=E["PIPE"])
+                  elif not active and state == "RUNNING":
+                      pipes.stop_pipe(Name=E["PIPE"])
+              want = "ENABLED" if active and E["JOBS"] == "ENABLED" else "DISABLED"
+              s = scheduler.get_schedule(Name=E["SCHEDULE"])
+              if s["State"] != want:
+                  keys = ("Name", "GroupName", "Description", "ScheduleExpression", "ScheduleExpressionTimezone", "FlexibleTimeWindow", "Target")
+                  scheduler.update_schedule(State=want, **{k: s[k] for k in keys if k in s})
+
+          def handler(event, context):
+              # after 6 hours without access, SQS metrics start with a delay of up to 15 minutes, and with them the build server
+              sqs.get_queue_attributes(QueueUrl=E["QUEUE_URL"], AttributeNames=["ApproximateNumberOfMessages"])
+              record = get("owner#" + T, "region")
+              owner = record.get("region") or E["HOME_REGION"]
+              if not record and owner == ME:
+                  set_owner("home Region")
+              beat = get("health#" + T, PEER).get("at")
+              age = int(time.time() - calendar.timegm(time.strptime(beat, "%Y-%m-%dT%H:%M:%SZ"))) if beat else None
+              reason = ""
+              if owner != ME:
+                  if event.get("action") == "takeover":
+                      reason = "requested"
+                  elif age is not None and age > int(E["MAX_AGE"]):
+                      reason = f"no heartbeat from {PEER} for {age // 60} minutes"
+              if reason:
+                  set_owner(reason)
+                  owner = ME
+              follow(owner == ME)
+              if reason:
+                  if E["JOBS"] == "ENABLED":  # an interrupted build of the other Region is repeated here
+                      sqs.send_message(QueueUrl=E["QUEUE_URL"], MessageBody=json.dumps({"target": T, "architecture": E["ARCH"], "set": "@world"}))
+                  if E["TOPIC"]:
+                      boto3.client("sns").publish(TopicArn=E["TOPIC"], Subject=f"Gentoo build: {ME} took over {T}", Message=f"{ME} builds {T} now, reason: {reason}. To switch back: bash deploy.sh takeover {PEER} {T}")
+              out = {"target": T, "region": ME, "owner": owner, "peer": PEER, "peerHeartbeatAge": age, "takeover": reason}
+              if age is not None:
+                  out["_aws"] = {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{"Namespace": "Gentoo", "Dimensions": [["target"]], "Metrics": [{"Name": "peerHeartbeatAge", "Unit": "Seconds"}]}]}
+              print(json.dumps(out))
+              out.pop("_aws", None)
+              return out
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-health
+
+  HeartbeatSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: !Sub 'Heartbeat of this Region for ${Target}'
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:dynamodb:putItem'
+        RoleArn: !GetAtt HeartbeatRole.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 120
+          MaximumRetryAttempts: 2
+        Input: !Sub '{"TableName":"gentoo-builds","Item":{"target":{"S":"health#${Target}"},"item":{"S":"${AWS::Region}"},"at":{"S":"<aws.scheduler.scheduled-time>"}}}'
+
+  HealthCheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: !Sub 'Checks the other build Region of ${Target}'
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt HealthCheckFunction.Arn
+        RoleArn: !GetAtt HeartbeatRole.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 120
+          MaximumRetryAttempts: 2
+        Input: '{"action":"check"}'
+
+  PeerHeartbeatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The other build Region sends no heartbeat
+      Namespace: Gentoo
+      MetricName: peerHeartbeatAge
+      Dimensions:
+        - Name: target
+          Value: !Ref Target
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref TakeoverAfterSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: ignore
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-peer-heartbeat
+
+  HealthCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The health check fails or does not run
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HealthCheckFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-health-check
+
+  NoBuildServerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A build job is waiting for two hours and no build server works on it, for example without Spot capacity
+      Metrics:
+        - Id: stuck
+          Label: Waiting job without build server
+          Expression: IF(visible > 0 AND inflight == 0, 1, 0)
+        - Id: visible
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SQS
+              MetricName: ApproximateNumberOfMessagesVisible
+              Dimensions:
+                - Name: QueueName
+                  Value: !GetAtt BuildQueue.QueueName
+            Period: 300
+            Stat: Maximum
+        - Id: inflight
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SQS
+              MetricName: ApproximateNumberOfMessagesNotVisible
+              Dimensions:
+                - Name: QueueName
+                  Value: !GetAtt BuildQueue.QueueName
+            Period: 300
+            Stat: Maximum
+      EvaluationPeriods: 24
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-no-build-server
+
+Outputs:
+  BuildQueue:
+    Description: 'The build queue'
+    Value: !Ref BuildQueue
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Queue'
+  BuildQueueArn:
+    Description: 'The ARN of the build queue'
+    Value: !GetAtt BuildQueue.Arn
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Queue-Arn'
+  BuildQueueName:
+    Description: 'The name of the build queue, used by the scaling alarms'
+    Value: !GetAtt BuildQueue.QueueName
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Queue-Name'
+  BuildDeadLetterQueue:
+    Description: 'The queue for failed build jobs'
+    Value: !Ref BuildDeadLetterQueue
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-DLQ'
+  BuildRoleArn:
+    Description: 'The IAM role of the build server'
+    Value: !GetAtt BuildRole.Arn
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Role-Arn'
+  BuildInstanceProfile:
+    Description: 'The instance profile of the build server'
+    Value: !Ref BuildInstanceProfile
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Instance-Profile'
+  BuildInstanceProfileArn:
+    Description: 'The ARN of the instance profile'
+    Value: !GetAtt BuildInstanceProfile.Arn
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Build-Instance-Profile-Arn'
+  HealthCheckFunction:
+    Description: 'The health check, also used for a planned takeover'
+    Value: !Ref HealthCheckFunction
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Health-Check'
+  AlarmTopic:
+    Condition: HasAlarmEmail
+    Description: 'The topic for alarms'
+    Value: !Ref AlarmTopic
+    Export:
+      Name: !Sub 'Gentoo-${Target}-Alarm-Topic'

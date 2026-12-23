@@ -1,0 +1,11 @@
+# Contents of every release
+app-admin/awscli
+app-admin/sudo
+app-emulation/cloud-init
+app-portage/gentoolkit
+net-misc/chrony
+net-misc/dhcpcd
+sys-boot/grub
+sys-fs/growpart
+sys-kernel/dracut
+sys-kernel/installkernel

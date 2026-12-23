@@ -1,0 +1,36 @@
+#!/bin/bash
+# User data for the first boot of an official Gentoo image: SSM Agent, DHCP client for cloud-init, no SSH.
+# Started by "ami.sh launch BASE_AMI official", the instance needs no key pair and no inbound rule.
+exec > /var/log/gentoo-first-boot.log 2>&1
+set -euxo pipefail
+export HOME=/root LC_ALL=C.UTF-8
+
+# The SSM Agent comes first, so a problem in the next steps can be examined through Systems Manager
+imds=http://169.254.169.254/latest
+token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' $imds/api/token)
+region=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" $imds/meta-data/placement/region)
+case $(uname -m) in x86_64) deb=debian_amd64 ;; aarch64) deb=debian_arm64 ;; esac
+tmp=$(mktemp -d); cd "$tmp"
+curl -fsS --retry 5 -O "https://s3.$region.amazonaws.com/amazon-ssm-$region/latest/$deb/amazon-ssm-agent.deb"
+ar x amazon-ssm-agent.deb; mkdir root; tar -xf data.tar.* -C root      # never onto /, it would replace the link /lib
+install -m 755 root/usr/bin/* /usr/bin/
+mkdir -p /etc/amazon/ssm; cp -n root/etc/amazon/ssm/* /etc/amazon/ssm/
+install -m 644 "$(find root -name amazon-ssm-agent.service)" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now amazon-ssm-agent
+cd /; rm -rf "$tmp"
+
+# cloud-init starts sshd as a dependency, although the unit is disabled
+systemctl stop sshd.service sshd.socket || true
+systemctl mask sshd.service sshd.socket sshd@.service
+
+cat >> /etc/portage/make.conf <<'CONF'
+FEATURES="${FEATURES} getbinpkg"
+EMERGE_DEFAULT_OPTS="${EMERGE_DEFAULT_OPTS} --with-bdeps=n"
+CONF
+emerge-webrsync --quiet
+# without a DHCP client cloud-init waits almost four minutes at every first boot
+emerge --usepkgonly --noreplace --quiet --color=n net-misc/dhcpcd
+# the kernel of the image is not in the world set and depclean would remove it
+emerge --quiet --quiet-build=y --color=n sys-kernel/gentoo-kernel-bin
+touch /var/lib/gentoo-first-boot

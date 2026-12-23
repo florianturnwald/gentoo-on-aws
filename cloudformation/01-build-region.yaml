@@ -1,0 +1,1211 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - infrastructure of a build Region: VPC, endpoints, package bucket, build table and signing key'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Regions
+        Parameters:
+          - PrimaryBuildRegion
+          - SecondBuildRegion
+          - ClientRegion1
+          - ClientRegion2
+          - ClientRegion3
+      - Label:
+          default: Connection of the Regions (second and third run)
+        Parameters:
+          - ConnectRegions
+          - BuildVpcIds
+          - ClientVpcIds
+          - ProtectBuildTable
+      - Label:
+          default: Network
+        Parameters:
+          - VpcCidr
+          - PrivateACidr
+          - PrivateBCidr
+          - EndpointZones
+      - Label:
+          default: Optional
+        Parameters:
+          - AdminPrincipalArn
+          - ExtraTagKey
+          - ExtraTagValue
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+      PrimaryBuildRegion:
+        default: First build Region
+      SecondBuildRegion:
+        default: Second build Region
+      ClientRegion1:
+        default: Client Region 1
+      ClientRegion2:
+        default: Client Region 2
+      ClientRegion3:
+        default: Client Region 3
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  PrimaryBuildRegion:
+    Description: 'Build Region with the global resources (build table, signing key). Deploy the stack in this Region and in the second build Region.'
+    Type: String
+    AllowedValues:
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  SecondBuildRegion:
+    Description: 'Build Region that takes over if the first one is not available'
+    Type: String
+    AllowedValues:
+      - none
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  ClientRegion1:
+    Description: 'Region in which Gentoo clients install the packages'
+    Type: String
+    AllowedValues:
+      - none
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  ClientRegion2:
+    Description: 'Region in which Gentoo clients install the packages'
+    Type: String
+    Default: none
+    AllowedValues:
+      - none
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  ClientRegion3:
+    Description: 'Region in which Gentoo clients install the packages'
+    Type: String
+    Default: none
+    AllowedValues:
+      - none
+      - us-east-1
+      - us-east-2
+      - us-west-1
+      - us-west-2
+      - ca-central-1
+      - sa-east-1
+      - eu-west-1
+      - eu-west-2
+      - eu-west-3
+      - eu-central-1
+      - eu-north-1
+      - ap-south-1
+      - ap-southeast-1
+      - ap-southeast-2
+      - ap-northeast-1
+      - ap-northeast-2
+      - ap-northeast-3
+  ConnectRegions:
+    Description: 'no in the first run. yes as soon as the stacks of all Regions exist: enables the replication and creates the global resources.'
+    Type: String
+    Default: 'no'
+    AllowedValues:
+      - 'no'
+      - 'yes'
+  BuildVpcIds:
+    Description: 'Second run: VPC IDs of the build Regions, separated by commas without spaces'
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^vpc-[0-9a-f]+(,vpc-[0-9a-f]+)*$'
+  ClientVpcIds:
+    Description: 'Second run: VPC IDs of the client Regions, separated by commas without spaces'
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^vpc-[0-9a-f]+(,vpc-[0-9a-f]+)*$'
+  ProtectBuildTable:
+    Description: 'Third run: yes adds the resource policies to the build table. DynamoDB does not allow it in the update that creates the replicas.'
+    Type: String
+    Default: 'no'
+    AllowedValues:
+      - 'no'
+      - 'yes'
+  VpcCidr:
+    Description: 'VPC Cidr e.g. 10.50.0.0/20'
+    Type: String
+    Default: 10.50.0.0/20
+  PrivateACidr:
+    Description: 'Private A Cidr e.g. 10.50.0.0/24'
+    Type: String
+    Default: 10.50.0.0/24
+  PrivateBCidr:
+    Description: 'Private B Cidr e.g. 10.50.1.0/24'
+    Type: String
+    Default: 10.50.1.0/24
+  EndpointZones:
+    Description: 'Number of Availability Zones with interface endpoints. Each endpoint is billed per zone and hour.'
+    Type: String
+    Default: '1'
+    AllowedValues:
+      - '1'
+      - '2'
+  AdminPrincipalArn:
+    Description: 'Optional IAM role or user ARN that may access the data from outside the VPC, e.g. to upload the configuration'
+    Type: String
+    Default: ''
+  ExtraTagKey:
+    Description: 'Optional tag for the table replicas in the other Regions, e.g. to exclude them from an account clean up. Add the same tag to the stack.'
+    Type: String
+    Default: ''
+  ExtraTagValue:
+    Description: 'Value of the optional tag'
+    Type: String
+    Default: 'true'
+
+Rules:
+  EachRegionOnce:
+    Assertions:
+      - Assert: !Or [!Equals [!Ref SecondBuildRegion, none], !Not [!Equals [!Ref PrimaryBuildRegion, !Ref SecondBuildRegion]]]
+        AssertDescription: 'PrimaryBuildRegion and SecondBuildRegion must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion1, none], !Not [!Equals [!Ref PrimaryBuildRegion, !Ref ClientRegion1]]]
+        AssertDescription: 'PrimaryBuildRegion and ClientRegion1 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion2, none], !Not [!Equals [!Ref PrimaryBuildRegion, !Ref ClientRegion2]]]
+        AssertDescription: 'PrimaryBuildRegion and ClientRegion2 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion3, none], !Not [!Equals [!Ref PrimaryBuildRegion, !Ref ClientRegion3]]]
+        AssertDescription: 'PrimaryBuildRegion and ClientRegion3 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion1, none], !Not [!Equals [!Ref SecondBuildRegion, !Ref ClientRegion1]]]
+        AssertDescription: 'SecondBuildRegion and ClientRegion1 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion2, none], !Not [!Equals [!Ref SecondBuildRegion, !Ref ClientRegion2]]]
+        AssertDescription: 'SecondBuildRegion and ClientRegion2 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion3, none], !Not [!Equals [!Ref SecondBuildRegion, !Ref ClientRegion3]]]
+        AssertDescription: 'SecondBuildRegion and ClientRegion3 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion2, none], !Not [!Equals [!Ref ClientRegion1, !Ref ClientRegion2]]]
+        AssertDescription: 'ClientRegion1 and ClientRegion2 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion3, none], !Not [!Equals [!Ref ClientRegion1, !Ref ClientRegion3]]]
+        AssertDescription: 'ClientRegion1 and ClientRegion3 must be different'
+      - Assert: !Or [!Equals [!Ref ClientRegion3, none], !Not [!Equals [!Ref ClientRegion2, !Ref ClientRegion3]]]
+        AssertDescription: 'ClientRegion2 and ClientRegion3 must be different'
+  VpcIdsForTheSecondRun:
+    RuleCondition: !Equals [!Ref ConnectRegions, 'yes']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref BuildVpcIds, '']]
+        AssertDescription: 'BuildVpcIds is required to connect the Regions'
+      - Assert: !Not [!Equals [!Ref ClientVpcIds, '']]
+        AssertDescription: 'ClientVpcIds is required to connect the Regions'
+  ProtectAfterConnect:
+    RuleCondition: !Equals [!Ref ProtectBuildTable, 'yes']
+    Assertions:
+      - Assert: !Equals [!Ref ConnectRegions, 'yes']
+        AssertDescription: 'Connect the Regions before the build table is protected'
+
+Conditions:
+  IsPrimary: !Equals [!Ref AWS::Region, !Ref PrimaryBuildRegion]
+  Replicates: !Equals [!Ref ConnectRegions, 'yes']
+  HasGlobalResources: !And [!Condition IsPrimary, !Condition Replicates]
+  HasExtraTag: !Not [!Equals [!Ref ExtraTagKey, '']]
+  ProtectsTable: !Equals [!Ref ProtectBuildTable, 'yes']
+  HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, '']]
+  TwoEndpointZones: !Equals [!Ref EndpointZones, '2']
+  HasSecond: !Not [!Equals [!Ref SecondBuildRegion, none]]
+  HasClient1: !Not [!Equals [!Ref ClientRegion1, none]]
+  HasClient2: !Not [!Equals [!Ref ClientRegion2, none]]
+  HasClient3: !Not [!Equals [!Ref ClientRegion3, none]]
+  ToPrimary: !Not [!Condition IsPrimary]
+  ToSecond: !And [!Condition HasSecond, !Not [!Equals [!Ref AWS::Region, !Ref SecondBuildRegion]]]
+  ToClient1: !And [!Condition HasClient1, !Not [!Equals [!Ref AWS::Region, !Ref ClientRegion1]]]
+  ToClient2: !And [!Condition HasClient2, !Not [!Equals [!Ref AWS::Region, !Ref ClientRegion2]]]
+  ToClient3: !And [!Condition HasClient3, !Not [!Equals [!Ref AWS::Region, !Ref ClientRegion3]]]
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      CidrBlock: !Ref VpcCidr
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpc
+
+  VPCIpv6Cidr:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6Cidr
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PrivateACidr
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 2, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private-a
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6Cidr
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PrivateBCidr
+      Ipv6CidrBlock: !Select [1, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 2, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private-b
+
+  EgressOnlyInternetGateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-eigw
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-private
+
+  PrivateIpv6Route:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    DependsOn:
+      - PrivateSubnetARouteTableAssociation
+      - PrivateSubnetBRouteTableAssociation
+    Properties:
+      VpcEndpointType: Gateway
+      IpAddressType: dualstack
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcId: !Ref VPC
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-s3
+
+  DynamoDBGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Gateway
+      # wrong Region: this name does not exist there and the stack is rolled back
+      ServiceName: !Sub
+        - 'com.amazonaws.${Region}.dynamodb'
+        - Region: !If [IsPrimary, !Ref PrimaryBuildRegion, !Ref SecondBuildRegion]
+      VpcId: !Ref VPC
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-dynamodb
+
+  SGInterfaceEndpoints:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTPS to the interface endpoints from the VPC CIDR
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: HTTPS from the VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce
+
+  InterfaceVPCESSM:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-ssm
+
+  InterfaceVPCESSMMessages:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-ssmmessages
+
+  InterfaceVPCESQS:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.sqs'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-sqs
+
+  InterfaceVPCESecretsManager:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
+      VpcId: !Ref VPC
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !If [TwoEndpointZones, !Ref PrivateSubnetB, !Ref AWS::NoValue]
+      SecurityGroupIds:
+        - !Ref SGInterfaceEndpoints
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-vpce-secretsmanager
+
+  SGBuild:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo build server, no inbound rules
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to the VPC endpoints, there is no IPv4 route to the internet
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIpv6: '::/0'
+          Description: HTTPS for Gentoo downloads over IPv6
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIpv6: '::/0'
+          Description: HTTP for Gentoo mirrors over IPv6
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-build
+
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Condition: Replicates
+    Properties:
+      Path: /gentoo-replication/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: replicate-packages
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetReplicationConfiguration'
+                  - 's3:ListBucket'
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}'
+              - Effect: Allow
+                Action:
+                  - 's3:GetObjectVersionForReplication'
+                  - 's3:GetObjectVersionAcl'
+                  - 's3:GetObjectVersionTagging'
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}/*'
+              - Effect: Allow
+                Action:
+                  - 's3:ReplicateObject'
+                  - 's3:ReplicateDelete'
+                  - 's3:ReplicateTags'
+                Resource:
+                  - !If
+                    - ToPrimary
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${PrimaryBuildRegion}/*'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - ToSecond
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}/*'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - ToClient1
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion1}/*'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - ToClient2
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion2}/*'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - ToClient3
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion3}/*'
+                    - !Ref AWS::NoValue
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-s3-replication
+
+  PackageBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: DynamoDBGatewayEndpoint
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'gentoo-packages-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-unfinished-builds
+            Status: Enabled
+            Prefix: work/
+            ExpirationInDays: 14
+          - Id: expire-build-logs
+            Status: Enabled
+            Prefix: logs/
+            ExpirationInDays: 90
+      ReplicationConfiguration: !If
+        - Replicates
+        - Role: !GetAtt ReplicationRole.Arn
+          Rules:
+            - !If
+              - ToPrimary
+              - Id: !Sub 'releases-to-${PrimaryBuildRegion}'
+                Status: Enabled
+                Priority: 1
+                Filter:
+                  Prefix: releases/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${PrimaryBuildRegion}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToSecond
+              - Id: !Sub 'releases-to-${SecondBuildRegion}'
+                Status: Enabled
+                Priority: 2
+                Filter:
+                  Prefix: releases/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToClient1
+              - Id: !Sub 'releases-to-${ClientRegion1}'
+                Status: Enabled
+                Priority: 3
+                Filter:
+                  Prefix: releases/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion1}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToClient2
+              - Id: !Sub 'releases-to-${ClientRegion2}'
+                Status: Enabled
+                Priority: 4
+                Filter:
+                  Prefix: releases/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion2}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToClient3
+              - Id: !Sub 'releases-to-${ClientRegion3}'
+                Status: Enabled
+                Priority: 5
+                Filter:
+                  Prefix: releases/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${ClientRegion3}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToPrimary
+              - Id: !Sub 'config-to-${PrimaryBuildRegion}'
+                Status: Enabled
+                Priority: 6
+                Filter:
+                  Prefix: config/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${PrimaryBuildRegion}'
+              - !Ref AWS::NoValue
+            - !If
+              - ToSecond
+              - Id: !Sub 'config-to-${SecondBuildRegion}'
+                Status: Enabled
+                Priority: 7
+                Filter:
+                  Prefix: config/
+                DeleteMarkerReplication:
+                  Status: Enabled
+                Destination:
+                  Bucket: !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}'
+              - !Ref AWS::NoValue
+        - !Ref AWS::NoValue
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-packages
+
+  PackageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PackageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadReleasesFromTheVpc
+            Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub '${PackageBucket.Arn}/releases/*'
+            Condition:
+              StringEquals:
+                'aws:SourceVpc': !Ref VPC
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt PackageBucket.Arn
+              - !Sub '${PackageBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+          - Sid: DenyDataAccessFromOutsideTheVpc
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 's3:GetObject*'
+              - 's3:PutObject*'
+              - 's3:DeleteObject*'
+              - 's3:ListBucket*'
+            Resource:
+              - !GetAtt PackageBucket.Arn
+              - !Sub '${PackageBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                'aws:SourceVpc': !Ref VPC
+              ArnNotLike:
+                'aws:PrincipalArn':
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-replication/*'
+                  - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              BoolIfExists:
+                'aws:PrincipalIsAWSService': 'false'
+
+  BuildTable:
+    Type: AWS::DynamoDB::GlobalTable
+    Condition: HasGlobalResources
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: gentoo-builds
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: target
+          AttributeType: S
+        - AttributeName: item
+          AttributeType: S
+      KeySchema:
+        - AttributeName: target
+          KeyType: HASH
+        - AttributeName: item
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      SSESpecification:
+        SSEEnabled: false
+      Replicas:
+        - Region: !Ref PrimaryBuildRegion
+          PointInTimeRecoverySpecification:
+            PointInTimeRecoveryEnabled: true
+          ResourcePolicy: !If
+            - ProtectsTable
+            - PolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+                  - Sid: DenyDataAccessFromOutsideTheVpc
+                    Effect: Deny
+                    Principal: '*'
+                    Action:
+                      - 'dynamodb:GetItem'
+                      - 'dynamodb:BatchGetItem'
+                      - 'dynamodb:Query'
+                      - 'dynamodb:Scan'
+                      - 'dynamodb:PutItem'
+                      - 'dynamodb:UpdateItem'
+                      - 'dynamodb:DeleteItem'
+                      - 'dynamodb:BatchWriteItem'
+                    Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${PrimaryBuildRegion}:${AWS::AccountId}:table/gentoo-builds'
+                    Condition:
+                      StringNotEquals:
+                        'aws:SourceVpc': !Split [',', !Sub '${BuildVpcIds},${ClientVpcIds}']
+                      ArnNotLike:
+                        'aws:PrincipalArn':
+                          - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-health/*'
+                          - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replication.dynamodb.amazonaws.com/AWSServiceRoleForDynamoDBReplication'
+                          - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+            - !Ref AWS::NoValue
+          Tags:
+            - Key: CREATED_BY
+              Value: !Ref TagCreatedBy
+            - Key: PURPOSE
+              Value: !Ref TagPurpose
+            - Key: OWNER
+              Value: !Ref TagOwner
+            - Key: Name
+              Value: gentoo-builds
+        - !If
+          - HasSecond
+          - Region: !Ref SecondBuildRegion
+            PointInTimeRecoverySpecification:
+              PointInTimeRecoveryEnabled: true
+            ResourcePolicy: !If
+              - ProtectsTable
+              - PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Sid: DenyDataAccessFromOutsideTheVpc
+                      Effect: Deny
+                      Principal: '*'
+                      Action:
+                        - 'dynamodb:GetItem'
+                        - 'dynamodb:BatchGetItem'
+                        - 'dynamodb:Query'
+                        - 'dynamodb:Scan'
+                        - 'dynamodb:PutItem'
+                        - 'dynamodb:UpdateItem'
+                        - 'dynamodb:DeleteItem'
+                        - 'dynamodb:BatchWriteItem'
+                      Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${SecondBuildRegion}:${AWS::AccountId}:table/gentoo-builds'
+                      Condition:
+                        StringNotEquals:
+                          'aws:SourceVpc': !Split [',', !Sub '${BuildVpcIds},${ClientVpcIds}']
+                        ArnNotLike:
+                          'aws:PrincipalArn':
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-health/*'
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replication.dynamodb.amazonaws.com/AWSServiceRoleForDynamoDBReplication'
+                            - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              - !Ref AWS::NoValue
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-builds
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+        - !If
+          - HasClient1
+          - Region: !Ref ClientRegion1
+            PointInTimeRecoverySpecification:
+              PointInTimeRecoveryEnabled: true
+            ResourcePolicy: !If
+              - ProtectsTable
+              - PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Sid: DenyDataAccessFromOutsideTheVpc
+                      Effect: Deny
+                      Principal: '*'
+                      Action:
+                        - 'dynamodb:GetItem'
+                        - 'dynamodb:BatchGetItem'
+                        - 'dynamodb:Query'
+                        - 'dynamodb:Scan'
+                        - 'dynamodb:PutItem'
+                        - 'dynamodb:UpdateItem'
+                        - 'dynamodb:DeleteItem'
+                        - 'dynamodb:BatchWriteItem'
+                      Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${ClientRegion1}:${AWS::AccountId}:table/gentoo-builds'
+                      Condition:
+                        StringNotEquals:
+                          'aws:SourceVpc': !Split [',', !Sub '${BuildVpcIds},${ClientVpcIds}']
+                        ArnNotLike:
+                          'aws:PrincipalArn':
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-health/*'
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replication.dynamodb.amazonaws.com/AWSServiceRoleForDynamoDBReplication'
+                            - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              - !Ref AWS::NoValue
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-builds
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+        - !If
+          - HasClient2
+          - Region: !Ref ClientRegion2
+            PointInTimeRecoverySpecification:
+              PointInTimeRecoveryEnabled: true
+            ResourcePolicy: !If
+              - ProtectsTable
+              - PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Sid: DenyDataAccessFromOutsideTheVpc
+                      Effect: Deny
+                      Principal: '*'
+                      Action:
+                        - 'dynamodb:GetItem'
+                        - 'dynamodb:BatchGetItem'
+                        - 'dynamodb:Query'
+                        - 'dynamodb:Scan'
+                        - 'dynamodb:PutItem'
+                        - 'dynamodb:UpdateItem'
+                        - 'dynamodb:DeleteItem'
+                        - 'dynamodb:BatchWriteItem'
+                      Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${ClientRegion2}:${AWS::AccountId}:table/gentoo-builds'
+                      Condition:
+                        StringNotEquals:
+                          'aws:SourceVpc': !Split [',', !Sub '${BuildVpcIds},${ClientVpcIds}']
+                        ArnNotLike:
+                          'aws:PrincipalArn':
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-health/*'
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replication.dynamodb.amazonaws.com/AWSServiceRoleForDynamoDBReplication'
+                            - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              - !Ref AWS::NoValue
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-builds
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+        - !If
+          - HasClient3
+          - Region: !Ref ClientRegion3
+            PointInTimeRecoverySpecification:
+              PointInTimeRecoveryEnabled: true
+            ResourcePolicy: !If
+              - ProtectsTable
+              - PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Sid: DenyDataAccessFromOutsideTheVpc
+                      Effect: Deny
+                      Principal: '*'
+                      Action:
+                        - 'dynamodb:GetItem'
+                        - 'dynamodb:BatchGetItem'
+                        - 'dynamodb:Query'
+                        - 'dynamodb:Scan'
+                        - 'dynamodb:PutItem'
+                        - 'dynamodb:UpdateItem'
+                        - 'dynamodb:DeleteItem'
+                        - 'dynamodb:BatchWriteItem'
+                      Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${ClientRegion3}:${AWS::AccountId}:table/gentoo-builds'
+                      Condition:
+                        StringNotEquals:
+                          'aws:SourceVpc': !Split [',', !Sub '${BuildVpcIds},${ClientVpcIds}']
+                        ArnNotLike:
+                          'aws:PrincipalArn':
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-health/*'
+                            - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replication.dynamodb.amazonaws.com/AWSServiceRoleForDynamoDBReplication'
+                            - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
+              - !Ref AWS::NoValue
+            Tags:
+              - Key: CREATED_BY
+                Value: !Ref TagCreatedBy
+              - Key: PURPOSE
+                Value: !Ref TagPurpose
+              - Key: OWNER
+                Value: !Ref TagOwner
+              - Key: Name
+                Value: gentoo-builds
+              - !If
+                - HasExtraTag
+                - Key: !Ref ExtraTagKey
+                  Value: !Ref ExtraTagValue
+                - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+
+  SigningKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasGlobalResources
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: gentoo/binpkg-signing-key
+      Description: 'Private OpenPGP key for signing binary packages. The value is set manually, not by CloudFormation.'
+      ReplicaRegions: !If
+        - HasSecond
+        - - Region: !Ref SecondBuildRegion
+        - !Ref AWS::NoValue
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-binpkg-signing-key
+
+  SigningKeyPolicy:
+    Type: AWS::SecretsManager::ResourcePolicy
+    Condition: HasGlobalResources
+    Properties:
+      SecretId: !Ref SigningKeySecret
+      BlockPublicPolicy: true
+      ResourcePolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyReadFromOutsideTheVpc
+            Effect: Deny
+            Principal: '*'
+            Action: 'secretsmanager:GetSecretValue'
+            Resource: '*'
+            Condition:
+              StringNotEquals:
+                'aws:SourceVpc': !Split [',', !Ref BuildVpcIds]
+
+Outputs:
+  VPC:
+    Description: 'The Gentoo VPC'
+    Value: !Ref VPC
+    Export:
+      Name: Gentoo-VPC
+  VpcCidr:
+    Description: 'The IPv4 Cidr of the VPC'
+    Value: !GetAtt VPC.CidrBlock
+    Export:
+      Name: Gentoo-VPC-Cidr
+  VpcIpv6Cidr:
+    Description: 'The IPv6 Cidr of the VPC'
+    Value: !Select [0, !GetAtt VPC.Ipv6CidrBlocks]
+    Export:
+      Name: Gentoo-VPC-Ipv6Cidr
+  PrivateRouteTable:
+    Description: 'The private VPC RouteTable'
+    Value: !Ref PrivateRouteTable
+    Export:
+      Name: Gentoo-Private-RT
+  PrivateSubnetA:
+    Description: 'The private Subnet in AZ a'
+    Value: !Ref PrivateSubnetA
+    Export:
+      Name: Gentoo-Private-SubnetA
+  PrivateSubnetB:
+    Description: 'The private Subnet in AZ b'
+    Value: !Ref PrivateSubnetB
+    Export:
+      Name: Gentoo-Private-SubnetB
+  EgressOnlyInternetGateway:
+    Description: 'The egress-only internet gateway for IPv6'
+    Value: !Ref EgressOnlyInternetGateway
+    Export:
+      Name: Gentoo-Egress-Only-IGW
+  S3GatewayEndpoint:
+    Description: 'The S3 gateway endpoint'
+    Value: !Ref S3GatewayEndpoint
+    Export:
+      Name: Gentoo-VPCE-S3
+  DynamoDBGatewayEndpoint:
+    Description: 'The DynamoDB gateway endpoint'
+    Value: !Ref DynamoDBGatewayEndpoint
+    Export:
+      Name: Gentoo-VPCE-DynamoDB
+  SGInterfaceEndpoints:
+    Description: 'The Security Group of the interface endpoints'
+    Value: !Ref SGInterfaceEndpoints
+    Export:
+      Name: Gentoo-SG-VPCE
+  SGBuild:
+    Description: 'The Security Group of the build servers'
+    Value: !Ref SGBuild
+    Export:
+      Name: Gentoo-SG-Build
+  PackageBucket:
+    Description: 'The package bucket'
+    Value: !Ref PackageBucket
+    Export:
+      Name: Gentoo-Package-Bucket
+  PackageBucketArn:
+    Description: 'The ARN of the package bucket'
+    Value: !GetAtt PackageBucket.Arn
+    Export:
+      Name: Gentoo-Package-Bucket-Arn
+  BuildTable:
+    Condition: HasGlobalResources
+    Description: 'The global table for build state and requests'
+    Value: !Ref BuildTable
+    Export:
+      Name: Gentoo-Build-Table
+  BuildTableStreamArn:
+    Condition: HasGlobalResources
+    Description: 'The stream of the global table in this Region'
+    Value: !GetAtt BuildTable.StreamArn
+    Export:
+      Name: Gentoo-Build-Table-Stream
+  SigningKeySecretArn:
+    Condition: HasGlobalResources
+    Description: 'The secret for the signing key, its value is set manually'
+    Value: !Ref SigningKeySecret
+    Export:
+      Name: Gentoo-Signing-Key

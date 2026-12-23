@@ -1,0 +1,254 @@
+#!/bin/bash
+# Build worker for one target. Takes jobs from SQS, builds in a clean stage3 chroot, signs and publishes to S3.
+# Needs /etc/gentoo-build.conf: TARGET BUCKET QUEUE_URL SECRET_ID TABLE AWS_DEFAULT_REGION
+# Target configuration in s3://BUCKET/config/TARGET/: target.conf (STAGE3, PROFILE), portage/, world, buildonly, allowed, overlay/
+set -euo pipefail
+. "${CONF:-/etc/gentoo-build.conf}"
+export AWS_DEFAULT_REGION AWS_PAGER="" LC_ALL=C.UTF-8
+W=${WORKDIR:-/var/lib/gentoo-build}
+KEYDIR=${KEYDIR:-/run/gentoo-build-key}      # tmpfs, never visible in the chroot
+MIRROR=https://distfiles.gentoo.org/releases
+RELEASE_KEY=${RELEASE_KEY:-13EBBDBEDE7A12775DFDB1BABB572E0E2D182910}
+IMDS=${IMDS:-http://169.254.169.254/latest}
+C="$W/chroot"; S3="s3://$BUCKET"; REL="releases/$TARGET"
+log() { echo "$(date -u +%FT%TZ) $*"; }
+fail() { log "ERROR: $*"; return 1; }
+json() { python3 -c 'import json,sys
+v=json.load(sys.stdin)
+for k in sys.argv[1:]: v=v[int(k)] if isinstance(v,list) else v.get(k,"")
+print(v)' "$@" 2>/dev/null; }
+
+load_key() {
+  [ -s "$KEYDIR/fpr" ] && return
+  install -d -m 700 "$KEYDIR"
+  aws secretsmanager get-secret-value --secret-id "$SECRET_ID" --query SecretString --output text \
+    | gpg --homedir "$KEYDIR" --batch --quiet --import || fail "cannot load the signing key"
+  gpg --homedir "$KEYDIR" --batch --with-colons --list-secret-keys | awk -F: '/^fpr/{print $10; exit}' > "$KEYDIR/fpr"
+  FPR=$(cat "$KEYDIR/fpr"); [ -n "$FPR" ] || fail "no secret key found"
+  # Portage accepts signatures of earlier builds only from a trusted key
+  echo "$FPR:6:" | gpg --homedir "$KEYDIR" --batch --quiet --import-ownertrust
+  gpg --homedir "$KEYDIR" --batch --quiet --check-trustdb      # Portage runs gpg with --no-auto-check-trustdb
+}
+
+state() { # ITEM STATUS BUILD
+  aws dynamodb put-item --table-name "$TABLE" --item "{\"target\":{\"S\":\"$TARGET\"},\"item\":{\"S\":\"$1\"},\"status\":{\"S\":\"$2\"},\"build\":{\"S\":\"$3\"},\"updated\":{\"S\":\"$(date -u +%FT%TZ)\"}}"
+}
+
+owned() { # true if this Region is responsible for the target, the health check changes the owner
+  aws dynamodb get-item --table-name "$TABLE" --key "{\"target\":{\"S\":\"owner#$TARGET\"},\"item\":{\"S\":\"region\"}}" \
+    --query Item.region.S --output text > "$W/owner"
+  case $(cat "$W/owner") in "$AWS_DEFAULT_REGION"|None|"") ;; *) return 1 ;; esac
+}
+
+in_chroot() { chroot "$C" /usr/bin/env -i HOME=/root TERM=dumb PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 "$@"; }
+
+unmount_chroot() { if mountpoint -q "$C/proc" 2>/dev/null; then umount -R -l "$C"/{dev,sys,proc} || true; fi; }
+
+prepare_chroot() {
+  unmount_chroot; rm -rf "$C"; mkdir -p "$C" "$W"/{pkg,dist,config,dl}
+  aws s3 sync --quiet --delete "$S3/config/$TARGET/" "$W/config/"
+  . "$W/config/target.conf"; : "${STAGE3:?}" "${PROFILE:?}"
+  local arch=${STAGE3%%-*} rel
+  case $arch:${HOST_ARCH:-$(uname -m)} in arm64:aarch64|amd64:x86_64) ;;
+    *) fail "a release for $arch needs a build server with the same architecture, this one is $(uname -m)" ;;
+  esac
+  rel=$(curl -fsSL "$MIRROR/$arch/autobuilds/latest-stage3-$STAGE3.txt" | awk '/\.tar\.xz [0-9]+/{print $1; exit}')
+  curl -fsSL -o "$W/dl/stage3.tar.xz" "$MIRROR/$arch/autobuilds/$rel"
+  curl -fsSL -o "$W/dl/stage3.asc" "$MIRROR/$arch/autobuilds/$rel.asc"
+  gpg --homedir "$W/gentoo-key" --batch --status-fd 1 --verify "$W/dl/stage3.asc" "$W/dl/stage3.tar.xz" \
+    > "$W/dl/status" 2>/dev/null || fail "bad signature on the stage3 archive"
+  grep -q "VALIDSIG .*$RELEASE_KEY\$" "$W/dl/status" || fail "the stage3 archive is not signed by the Gentoo release key"
+  tar -xpf "$W/dl/stage3.tar.xz" --xattrs-include='*.*' --numeric-owner -C "$C"
+  cp -L /etc/resolv.conf "$C/etc/resolv.conf"
+  mount --types proc /proc "$C/proc"
+  mount --rbind /sys "$C/sys"; mount --make-rslave "$C/sys"
+  mount --rbind /dev "$C/dev"; mount --make-rslave "$C/dev"
+  # only your own packages are reused, the Gentoo binary package host is removed
+  rm -rf "$C"/etc/portage/binrepos.conf "$C"/etc/portage/gnupg
+  cp -R "$W/config/portage/." "$C/etc/portage/"
+  if [ -s "$W/config/overlay/profiles/repo_name" ]; then      # your own ebuilds, optional
+    mkdir -p "$C/var/db/repos" "$C/etc/portage/repos.conf"
+    cp -R "$W/config/overlay" "$C/var/db/repos/own"; chown -R 0:0 "$C/var/db/repos/own"; chmod -R u=rwX,go=rX "$C/var/db/repos/own"
+    printf '[own]\nlocation = /var/db/repos/own\nauto-sync = no\n' > "$C/etc/portage/repos.conf/own.conf"
+  fi
+  gpg --homedir "$KEYDIR" --batch --armor --export "$FPR" > "$C/root/own.asc"
+  in_chroot install -d -m 755 /etc/portage/gnupg
+  in_chroot gpg --homedir /etc/portage/gnupg --batch --quiet --import /root/own.asc
+  echo "$FPR:6:" | in_chroot gpg --homedir /etc/portage/gnupg --batch --quiet --import-ownertrust
+  in_chroot gpg --homedir /etc/portage/gnupg --batch --quiet --check-trustdb
+  in_chroot find /etc/portage/gnupg -type f -exec chmod 644 {} +
+}
+
+save_work() { aws s3 sync --quiet "$W/pkg/" "$S3/work/$TARGET/" --exclude 'Packages*' --exclude '*.partial*' || true; }
+
+visibility() { aws sqs change-message-visibility --queue-url "$QUEUE_URL" --receipt-handle "$1" --visibility-timeout "$2" || true; }
+
+spot_notice() { # EC2 announces a Spot interruption two minutes in advance
+  local t
+  t=$(curl -fsS -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$IMDS/api/token" 2>/dev/null) || return 1
+  curl -fsS -m 2 -H "X-aws-ec2-metadata-token: $t" "$IMDS/meta-data/spot/instance-action" >/dev/null 2>&1
+}
+
+heartbeat() { # RECEIPT, keeps the job invisible and saves finished packages while the build is running
+  local n=0
+  visibility "$1" 900
+  while sleep "${POLL:-10}"; do
+    if spot_notice; then
+      log "Spot interruption: save the finished packages and return the job"
+      save_work; visibility "$1" 0; return
+    fi
+    n=$((n + 1))
+    if [ $((n % ${SAVE_EVERY:-30})) -eq 0 ]; then visibility "$1" 900; save_work; fi
+  done
+}
+
+drop_broken() { # a package that was cut off by an interruption would be reused and break every later build
+  local f
+  while IFS= read -r -d '' f; do
+    if ! tar -tf "$f" 2>/dev/null | grep -c '/Manifest$' >/dev/null; then log "remove broken package ${f##*/}"; rm -f "$f"; fi
+  done < <(find "$W/pkg" -name '*.gpkg.tar' -print0)
+}
+
+sign_packages() {
+  local f
+  while IFS= read -r -d '' f; do
+    BINPKG_GPG_SIGNING_GPG_HOME="$KEYDIR" BINPKG_GPG_SIGNING_KEY="$FPR" \
+      BINPKG_GPG_VERIFY_GPG_HOME="$KEYDIR" GPG_VERIFY_USER_DROP="" \
+      gpkg-sign --allow-unsigned --skip-signed "$f" >/dev/null || fail "cannot sign $f"
+  done < <(find "$W/pkg" -name '*.gpkg.tar' -print0)
+}
+
+drop_duplicates() { # NAME-VERSION-BUILD.gpkg.tar, only the newest build of a version is of use
+  local f last=""
+  while IFS= read -r f; do
+    if [ "${f%-*}" = "$last" ]; then rm -f "$f"; else last=${f%-*}; fi
+  done < <(find "$W/pkg" -name '*.gpkg.tar' | sort -rV)
+}
+
+write_index() { # Portage leaves out packages whose signature it cannot verify, so it needs the keyring
+  rm -f "$W"/pkg/Packages*
+  PKGDIR="$W/pkg" BINPKG_GPG_VERIFY_GPG_HOME="$KEYDIR" GPG_VERIFY_USER_DROP="" emaint --fix binhost >/dev/null
+}
+
+publish() { # BUILD
+  local b=$1 f n files=(repo.tar.xz repo.tar.xz.asc)
+  log "sign packages"
+  sign_packages; drop_duplicates
+  write_index
+  n=$(find "$W/pkg" -name '*.gpkg.tar' | wc -l); [ "$n" -gt 0 ] || fail "no packages"
+  [ "$(grep -c '^CPV:' "$W/pkg/Packages")" -eq "$n" ] || fail "the index does not list all $n packages"
+  if [ ! -s "$W/repo.tar.xz" ]; then tar -C "$C/var/db/repos/gentoo" -cf - . | xz -T0 > "$W/repo.tar.xz"; fi
+  if [ -d "$C/var/db/repos/own" ]; then
+    tar -C "$C/var/db/repos/own" -cf - . | xz > "$W/overlay.tar.xz"; files+=(overlay.tar.xz overlay.tar.xz.asc)
+  fi
+  for f in "${files[@]}"; do
+    case $f in *.asc) gpg --homedir "$KEYDIR" --batch --yes --armor --local-user "$FPR" --detach-sign -o "$W/$f" "$W/${f%.asc}" ;; esac
+  done
+  printf '{"build":"%s","target":"%s","tree":"%s","started":"%s","seconds":%d,"packages":%d,"result":"ok"}\n' \
+    "$b" "$TARGET" "$(cat "$C/var/db/repos/gentoo/metadata/timestamp.chk" 2>/dev/null || true)" "$started" "$SECONDS" "$n" > "$W/build.json"
+  log "upload $n packages"
+  aws s3 sync --quiet "$W/pkg/" "$S3/$REL/$b/packages/" --exclude '*.partial*'
+  for f in "${files[@]}" build.json; do aws s3 cp --quiet "$W/$f" "$S3/$REL/$b/$f"; done
+  log "wait for the replication"
+  aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$REL/$b/" --query 'Contents[].[Key]' --output text > "$W/keys"
+  local tries=0 k s
+  while [ -s "$W/keys" ]; do
+    : > "$W/keys.new"
+    while read -r k; do
+      s=$(aws s3api head-object --bucket "$BUCKET" --key "$k" --query ReplicationStatus --output text)
+      case $s in COMPLETED|REPLICA|None) ;; FAILED) fail "replication failed: $k"; return 1 ;; *) echo "$k" >> "$W/keys.new" ;; esac
+    done < "$W/keys"
+    mv "$W/keys.new" "$W/keys"; [ -s "$W/keys" ] || break
+    tries=$((tries + 1))
+    # the status stays PENDING until all Regions are done, so one unavailable Region must not block the others
+    if [ "$tries" -ge "${REPL_TRIES:-60}" ]; then log "WARNING: replication of $(wc -l < "$W/keys") objects is still pending, publish anyway"; break; fi
+    sleep "${REPL_WAIT:-30}"
+  done
+  owned || { fail "another Region took over during the build, not published"; return 1; }
+  echo "$b" > "$W/CURRENT"; aws s3 cp --quiet "$W/CURRENT" "$S3/$REL/CURRENT"
+  state "BUILD#$b" ok "$b"; state CURRENT ok "$b"
+}
+
+build() { # PACKAGE (empty: scheduled build with a new repository snapshot)
+  local cur="" b extra
+  b="$(date -u +%Y%m%dT%H%M%SZ)-$TARGET"; started=$(date -u +%FT%TZ); SECONDS=0
+  log "build $b ${1:+(request: $1)}"; echo "$b" > "$W/id"
+  state "BUILD#$b" running "$b"
+  prepare_chroot
+  aws s3 cp --quiet "$S3/$REL/CURRENT" "$W/cur" 2>/dev/null && cur=$(cat "$W/cur")
+  # earlier packages of your own builds: last release, then the rest of an interrupted build
+  [ -z "$cur" ] || aws s3 sync --quiet "$S3/$REL/$cur/packages/" "$W/pkg/" --exclude 'Packages*'
+  aws s3 sync --quiet "$S3/work/$TARGET/" "$W/pkg/"
+  drop_broken; sign_packages      # Portage does not reuse unsigned packages, and those in work/ are not signed yet
+  aws s3 sync --quiet "$S3/distfiles/" "$W/dist/"
+  aws s3 cp --quiet "$S3/config/$TARGET/requested" "$W/requested" 2>/dev/null || : > "$W/requested"
+  if [ -n "$1" ] && ! grep -qxF "$1" "$W/requested"; then echo "$1" >> "$W/requested"; fi
+  mkdir -p "$C"/var/cache/{binpkgs,distfiles} "$C/var/db/repos/gentoo"
+  mount --bind "$W/pkg" "$C/var/cache/binpkgs"; mount --bind "$W/dist" "$C/var/cache/distfiles"
+  rm -f "$W/repo.tar.xz"
+  if [ -n "$1" ] && [ -n "$cur" ]; then      # a request stays on the repository state of the clients
+    aws s3 cp --quiet "$S3/$REL/$cur/repo.tar.xz" "$W/repo.tar.xz"
+    tar -xJf "$W/repo.tar.xz" -C "$C/var/db/repos/gentoo"
+  else
+    in_chroot emerge-webrsync --quiet
+  fi
+  in_chroot eselect profile set "$PROFILE"
+  write_index
+  cat "$W/config/world" "$W/requested" | grep -Ev '^ *(#|$)' | sort -u > "$C/var/lib/portage/world"
+  # every installed package is replaced, so nothing in the release comes from the stage3 archive
+  in_chroot emerge --emptytree --usepkg --buildpkg --binpkg-respect-use=y --binpkg-changed-deps=y \
+    --with-bdeps=y --quiet-build=y --color=n @world
+  mapfile -t extra < <(grep -Ev '^ *(#|$)' "$W/config/buildonly" 2>/dev/null || true)
+  if [ ${#extra[@]} -gt 0 ]; then      # packaged but not installed here, only their build dependencies are
+    in_chroot emerge --onlydeps --onlydeps-with-rdeps=n --usepkg --buildpkg --quiet-build=y --color=n "${extra[@]}"
+    in_chroot emerge --buildpkgonly --nodeps --usepkg --quiet-build=y --color=n "${extra[@]}"
+  fi
+  # keep only packages that this repository state still knows
+  in_chroot eclean-pkg --quiet || log "WARNING: eclean-pkg failed, is app-portage/gentoolkit in the world file?"
+  umount "$C/var/cache/binpkgs" "$C/var/cache/distfiles"
+  publish "$b"
+  aws s3 sync --quiet "$W/dist/" "$S3/distfiles/" --exclude '*.__download__' --exclude '.*'
+  [ -z "$1" ] || aws s3 cp --quiet "$W/requested" "$S3/config/$TARGET/requested"
+  aws s3 rm --quiet --recursive "$S3/work/$TARGET/"
+  log "done in $((SECONDS / 60)) minutes"
+}
+
+handle() { # MESSAGE JSON
+  local receipt body target package hb rc=0
+  receipt=$(json Messages 0 ReceiptHandle <<<"$1"); body=$(json Messages 0 Body <<<"$1")
+  target=$(json target <<<"$body" || true); package=$(json package <<<"$body" || true)
+  aws s3 cp --quiet "$S3/config/$TARGET/allowed" "$W/allowed" 2>/dev/null || : > "$W/allowed"
+  if [ "$target" != "$TARGET" ] || { [ -n "$package" ] && { [[ ! $package =~ ^[a-z0-9]+(-[a-z0-9]+)?/[A-Za-z0-9+_][A-Za-z0-9+_-]*$ ]] || ! grep -qxF "$package" "$W/allowed"; }; }; then
+    log "job rejected"; aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$receipt"; return
+  fi
+  if ! owned; then
+    log "$TARGET is built in $(cat "$W/owner"), job dropped"; aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$receipt"; return
+  fi
+  # a Region that takes over reads the requests of the last 24 hours again
+  if [ -n "$package" ] && aws s3 cp --quiet "$S3/config/$TARGET/requested" "$W/done" 2>/dev/null && grep -qxF "$package" "$W/done"; then
+    log "$package is already part of the release"; aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$receipt"; return
+  fi
+  heartbeat "$receipt" & hb=$!
+  set +e; ( set -e; build "$package" ) > >(tee "$W/build.log") 2>&1; rc=$?; set -e
+  pkill -P "$hb" 2>/dev/null || true; kill "$hb" 2>/dev/null || true; wait "$hb" 2>/dev/null || true
+  unmount_chroot
+  local id; id=$(cat "$W/id" 2>/dev/null || echo unknown)
+  aws s3 cp --quiet "$W/build.log" "$S3/logs/$TARGET/$id/build.log" || true
+  if [ $rc -eq 0 ]; then
+    aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$receipt"
+  else
+    log "build failed, see logs/$TARGET/$id/build.log"; state "BUILD#$id" failed "$id" || true
+    save_work; visibility "$receipt" 60
+  fi
+}
+
+mkdir -p "$W"; load_key; FPR=$(cat "$KEYDIR/fpr")
+if [ ! -d "$W/gentoo-key" ]; then
+  install -d -m 700 "$W/gentoo-key"
+  gpg --homedir "$W/gentoo-key" --batch --quiet --import "${GENTOO_KEY:-/usr/share/openpgp-keys/gentoo-release.asc}"
+fi
+log "worker for $TARGET is ready"
+while :; do
+  msg=$(aws sqs receive-message --queue-url "$QUEUE_URL" --max-number-of-messages 1 --wait-time-seconds 20 --output json || true)
+  if [ -n "$msg" ] && [ -n "$(json Messages <<<"$msg")" ]; then handle "$msg"; elif [ -n "${ONCE:-}" ]; then break; fi
+done
