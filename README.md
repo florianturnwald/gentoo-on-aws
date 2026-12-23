@@ -193,7 +193,7 @@ The clients may only send metrics and logs if `METRIC_NAMESPACE` is set in `sett
 sudo amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/doc/example-ipv6.json
 ```
 
-The example uses the namespace `Gentoo/Clients` and the dual-stack endpoints, because the clients reach the internet only over IPv6. In my test the build server needed 29 minutes for the release that added the agent. The client installed it in 10 seconds.
+The example uses the namespace `Gentoo/Clients` and the dual-stack endpoints, because the clients reach the internet only over IPv6. In my tests the build server needed 29 minutes on Arm and 36 minutes on x86 for the release that added the agent. The clients installed it in 10 and 14 seconds.
 
 ## x86
 
@@ -217,7 +217,7 @@ bash deploy.sh build eu-north-1 amd64-base
 
 My first x86 release took 254 minutes on a `large` instance. A first attempt had been stopped by a real Spot interruption after 32 minutes. An x86 client on a `t3.medium` then updated its 320 packages in 19 minutes without compiling.
 
-Emulation with QEMU is not an option for complete releases: compiling was 10 to 16 times slower in my tests, and Amazon SQS keeps a job reserved for at most 12 hours.
+Emulation with QEMU is not an option for complete releases. In my test on a `t4g.large`, x86 emulation made the `configure` script of bash 50 times slower and compiling single C files 120 to 161 times slower. Amazon SQS keeps a job reserved for at most 12 hours.
 
 ## Costs
 
