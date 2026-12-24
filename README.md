@@ -23,6 +23,8 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 1. [Building a Gentoo base AMI from the official cloud image](https://repost.aws/articles/ARJas5plOBSgG11QRUpwpIzQ/building-a-gentoo-base-ami-from-the-official-cloud-image-example-graviton-t9g-ssm-only)
 2. [Building a Gentoo base AMI from scratch with chroot](https://repost.aws/articles/ARz7JcjjDrTcuX7RpqXyWKbg/building-a-gentoo-base-ami-from-scratch-with-chroot-on-amazon-linux-example-graviton-t9g-ssm-only)
 3. [Gentoo build server and binhost on AWS](https://repost.aws/articles/AR2TlD57KIS-yaakIlmm4RwA/gentoo-build-server-binhost-on-aws-example-graviton-spot-two-build-regions-ssm-only)
+4. [Adding an amd64 target](https://repost.aws/articles/ARApvbBCgbTou1pQl9MmEAmQ/gentoo-build-server-binhost-on-aws-adding-an-amd64-target-example-spot-standby-region-ssm-only)
+5. [Your own ebuilds, with the CloudWatch agent as the example](https://repost.aws/articles/ARHIgVwzgdRlG5XM-qKsQExA/your-own-ebuilds-on-the-gentoo-build-server-on-aws-example-cloudwatch-agent-arm64-and-amd64-ipv6-only)
 
 ## How it works
 
@@ -68,7 +70,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 - **Regions:** up to two for building and one to three for clients, all different. The templates offer the 17 commercial Regions that are enabled by default. Decide on them first: the scripts do not cover adding or removing a Region later.
 - **Account plan:** the instance types that the scripts use are not on the list of types for AWS accounts on the Free plan. I have not tested the setup in such an account.
 - **Spot quota:** *All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests* has to allow at least 2 vCPUs in the build Regions.
-- **Spot price:** a build server starts only below 0.05 USD per hour. In some Regions this is not enough. On December 23, 2026, the lowest price of the three Graviton types was 0.0507 USD in ap-southeast-1 and 0.0499 USD in eu-central-1. Check the price and set `SPOT_MAX_PRICE` before you run `deploy.sh servers`.
+- **Spot price:** a build server starts only below 0.05 USD per hour. In some Regions this is not enough. On Dec 23, 2026, the lowest price of the three Graviton types was 0.0507 USD in ap-southeast-1 and 0.0499 USD in eu-central-1. Check the price and set `SPOT_MAX_PRICE` before you run `deploy.sh servers`.
 - **Names:** the stacks, exports, the table `gentoo-builds` and the secret `gentoo/binpkg-signing-key` have fixed names, so the setup can exist once per AWS account.
 
 The AMI is built on a temporary instance. It needs an instance profile with the managed policy `AmazonSSMManagedInstanceCore`. If you have none:
@@ -319,7 +321,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), arm64 and amd64, including takeover and Spot interruptions.
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
-- For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on December 23, 2026). A build was not run in every Region.
+- For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.
 
