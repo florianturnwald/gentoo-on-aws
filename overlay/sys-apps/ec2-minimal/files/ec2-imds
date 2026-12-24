@@ -1,0 +1,13 @@
+#!/bin/bash
+# Reads one value of the instance metadata service with IMDSv2, over IPv4 or IPv6.
+# Usage: ec2-imds meta-data/instance-id
+set -euo pipefail
+for i in {1..10}; do
+  for host in 169.254.169.254 '[fd00:ec2::254]'; do
+    if token=$(curl -fsS -g -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "http://$host/latest/api/token" 2>/dev/null); then
+      exec curl -fsS -g -m 10 --retry 3 -H "X-aws-ec2-metadata-token: $token" "http://$host/latest/$1"
+    fi
+  done
+  sleep 1
+done
+echo "no answer of the instance metadata service" >&2; exit 1

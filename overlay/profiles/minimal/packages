@@ -1,0 +1,21 @@
+# The minimal image installs only binary packages: no compiler, no documentation tools, no SSH
+-*dev-build/make
+-*net-mail/mailbase
+-*net-misc/iputils
+-*net-misc/wget
+-*sys-apps/diffutils
+-*sys-apps/kbd
+-*sys-apps/less
+-*sys-apps/man-pages
+-*sys-apps/net-tools
+-*sys-apps/which
+-*sys-devel/binutils
+-*sys-devel/gcc
+-*sys-devel/gnuconfig
+-*>=sys-devel/patch-2.7
+-*sys-process/psmisc
+-*virtual/dev-manager
+-*virtual/man
+-*virtual/os-headers
+-*virtual/pager
+-*virtual/ssh

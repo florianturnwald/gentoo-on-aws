@@ -1,0 +1,4 @@
+# Packages that clients may request
+app-admin/awscli
+app-editors/vim
+sys-process/htop

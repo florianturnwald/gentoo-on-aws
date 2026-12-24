@@ -1,0 +1,6 @@
+#!/bin/bash
+# Sets the private DNS name of the instance as host name at every start. systemd-networkd may not do this
+# without polkit. A static host name in /etc/hostname has priority.
+set -euo pipefail
+if [ -s /etc/hostname ]; then exit 0; fi
+hostnamectl hostname --transient "$(/usr/libexec/ec2-imds meta-data/local-hostname)"

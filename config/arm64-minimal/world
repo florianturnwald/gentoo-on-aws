@@ -1,0 +1,13 @@
+# Packages of the minimal image. gentoolkit is only needed on the build server
+app-admin/amazon-cloudwatch-agent
+app-admin/amazon-ssm-agent
+app-admin/sudo
+app-crypt/gnupg
+app-portage/gentoolkit
+net-misc/curl
+sys-apps/ec2-minimal
+sys-apps/iproute2
+sys-apps/portage
+sys-apps/systemd
+sys-fs/e2fsprogs
+sys-kernel/installkernel

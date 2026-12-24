@@ -39,7 +39,9 @@ rm -f "$R"/etc/ssh/ssh_host_* "$R"/root/.bash_history "$R"/var/lib/dhcpcd/*
 cloud-init clean --logs
 truncate -s 0 "$R/etc/machine-id"       # empty: every instance gets its own ID
 
-# Stop the agent only after it has reported the result of this command
+# Stop the agent only after it has reported the result of this command. Its files contain the instance ID, and after a
+# session also the role and the session name, which is often a mail address. It creates them again at the next start.
+# The journals can contain the same, also those of the instances that the base AMI was built on
 systemd-run --quiet --on-active=30 --timer-property=AccuracySec=1s /bin/bash -c \
-  "systemctl stop amazon-ssm-agent; rm -rf $R/var/lib/amazon/ssm/i-* $R/var/lib/amazon/ssm/Vault $R/var/log/amazon/ssm/* $here; journalctl --rotate; journalctl --vacuum-time=1s; systemctl poweroff"
+  "systemctl stop amazon-ssm-agent; rm -rf $R/var/lib/amazon/ssm/* $R/var/log/amazon/ssm/* $R/var/log/journal/* $here; systemctl poweroff"
 echo "Ready. The instance stops in 30 seconds."

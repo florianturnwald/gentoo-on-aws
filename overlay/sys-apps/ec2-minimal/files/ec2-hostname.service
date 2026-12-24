@@ -1,0 +1,13 @@
+[Unit]
+Description=Set the host name of the EC2 instance
+Wants=network-online.target
+After=network-online.target
+Before=amazon-ssm-agent.service ec2-user-data.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/ec2-hostname
+
+[Install]
+WantedBy=multi-user.target

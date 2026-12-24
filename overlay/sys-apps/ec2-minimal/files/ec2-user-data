@@ -1,0 +1,18 @@
+#!/bin/bash
+# Runs the user data of the instance once, if it is a script. cloud-config is not supported.
+set -euo pipefail
+state=/var/lib/ec2-user-data
+id=$(/usr/libexec/ec2-imds meta-data/instance-id)
+if [ "$(cat $state/instance 2>/dev/null || true)" = "$id" ]; then exit 0; fi
+install -d -m 700 $state
+if /usr/libexec/ec2-imds user-data > $state/user-data 2>/dev/null; then
+  if gzip -t $state/user-data 2>/dev/null; then gzip -dc < $state/user-data > $state/plain; mv $state/plain $state/user-data; fi
+  if [ "$(head -c 2 $state/user-data | tr -d '\0')" = '#!' ]; then
+    chmod 700 $state/user-data
+    echo "running the user data"
+    HOME=/root $state/user-data || echo "the user data ended with exit code $?" >&2
+  else
+    echo "the user data is not a script, nothing to do"
+  fi
+fi
+echo "$id" > $state/instance

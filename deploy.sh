@@ -128,7 +128,12 @@ case "${1:-}" in
     [ -f "../config/$2/target.conf" ] || { echo "config/$2/target.conf does not exist" >&2; exit 1; }
     account=$(aws sts get-caller-identity --query Account --output text)
     # the file "requested" is written by the build server, overlay/ is the same for all targets
-    aws s3 sync --region "$PRIMARY" --delete --exclude requested --exclude 'overlay/*' "../config/$2/" "s3://gentoo-packages-$account-$PRIMARY/config/$2/"
+    aws s3 sync --region "$PRIMARY" --delete --exclude requested --exclude 'overlay/*' --exclude 'kernel/*' --exclude portage/package.use/minimal \
+      "../config/$2/" "s3://gentoo-packages-$account-$PRIMARY/config/$2/"
+    case $2 in *-minimal*)      # the USE flags of the profile that the clients use, and the parts of the kernel configuration
+      aws s3 cp --region "$PRIMARY" ../overlay/profiles/minimal/package.use "s3://gentoo-packages-$account-$PRIMARY/config/$2/portage/package.use/minimal"
+      aws s3 sync --region "$PRIMARY" --delete ../kernel/ "s3://gentoo-packages-$account-$PRIMARY/config/$2/kernel/" ;;
+    esac
     if [ -f ../overlay/app-admin/amazon-cloudwatch-agent/Manifest ]; then
       aws s3 sync --region "$PRIMARY" --delete ../overlay/ "s3://gentoo-packages-$account-$PRIMARY/config/$2/overlay/"
     else

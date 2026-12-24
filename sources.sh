@@ -1,5 +1,5 @@
 #!/bin/bash
-# Creates the distfiles for the CloudWatch agent package in overlay/ and stores them in the package buckets.
+# Creates the distfiles for the agents in overlay/ and stores them in the package buckets: CloudWatch agent and SSM Agent.
 # The build servers reach the internet only over IPv6 and github.com has no IPv6 address. Portage also builds without network access.
 # Usage: sources.sh create | upload
 set -euo pipefail
@@ -13,6 +13,10 @@ ebuilds=("$PKG/$NAME"-*.ebuild)
 [ ${#ebuilds[@]} -eq 1 ] && [ -f "${ebuilds[0]}" ] || die "Expected exactly one ebuild in $PKG"
 P=$(basename "${ebuilds[0]}" .ebuild); VERSION=${P#"$NAME-"}
 FILES=("$P.tar.gz" "$P-vendor.tar.xz")
+# the archive of the SSM Agent contains its Go modules, so it is only downloaded and compared with the Manifest
+read -r _ SSM _ _ SSM_B2 _ < "$PWD/overlay/app-admin/amazon-ssm-agent/Manifest"
+
+ssm_ok() { [ -s "$WORK/$SSM" ] && [ "$(b2sum < "$WORK/$SSM" | cut -d' ' -f1)" = "$SSM_B2" ]; }
 
 manifest() { # prints the Manifest entries of the archives
   local f
@@ -46,18 +50,24 @@ case ${1:-} in
     mv "$WORK/part" "$WORK/${FILES[1]}"
     rm -rf "${WORK:?}/src" "${WORK:?}/go" "${WORK:?}/go-build"
     manifest > "$PKG/Manifest"
+    echo "== $SSM"
+    if ! ssm_ok; then
+      v=${SSM#amazon-ssm-agent-}; curl -fsSL -o "$WORK/$SSM" "https://github.com/aws/amazon-ssm-agent/archive/refs/tags/${v%.tar.gz}.tar.gz"
+      ssm_ok || die "$SSM does not match the Manifest"
+    fi
     ls -lh "$WORK"; echo "Next: bash $0 upload" ;;
   upload)    # to both build Regions, the prefix distfiles/ is not replicated
     . scripts/settings.sh
     require PRIMARY SECOND
     export AWS_PAGER=""
-    for f in "${FILES[@]}"; do [ -s "$WORK/$f" ] || die "$WORK/$f does not exist, run: bash $0 create"; done
+    for f in "${FILES[@]}" "$SSM"; do [ -s "$WORK/$f" ] || die "$WORK/$f does not exist, run: bash $0 create"; done
     [ "$(manifest)" = "$(cat "$PKG/Manifest" 2>/dev/null)" ] || die "The archives do not match $PKG/Manifest, run: bash $0 create"
+    ssm_ok || die "$SSM does not match the Manifest"
     account=$(aws sts get-caller-identity --query Account --output text)
     for r in "$PRIMARY" "$SECOND"; do
       [ "$r" != none ] || continue
-      for f in "${FILES[@]}"; do aws s3 cp --region "$r" --only-show-errors "$WORK/$f" "s3://gentoo-packages-$account-$r/distfiles/$f"; done
-      aws s3 ls --region "$r" "s3://gentoo-packages-$account-$r/distfiles/$P"
+      for f in "${FILES[@]}" "$SSM"; do aws s3 cp --region "$r" --only-show-errors "$WORK/$f" "s3://gentoo-packages-$account-$r/distfiles/$f"; done
+      aws s3 ls --region "$r" "s3://gentoo-packages-$account-$r/distfiles/amazon-"
     done
     echo "Next: bash deploy.sh config TARGET" ;;
   *) die "Usage: $0 create | upload" ;;

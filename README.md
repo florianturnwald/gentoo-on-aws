@@ -51,15 +51,19 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
-| `overlay/` | Ebuilds for packages that are not in the Gentoo ebuild repository, at the moment the CloudWatch agent |
+| `config/*-minimal/`, `config/*-minimal-hardened/` | Optional: targets for a [minimal and a hardened image](#minimal) |
+| `kernel/` | Kernel configuration of these images, with the reason for each part, and the script that puts it together |
+| `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent and the settings of the minimal images |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
 | `scripts/gentoo-request` | Requests a package from a server outside AWS |
 | `scripts/prepare-ami` | Installs the AWS CLI and both scripts on the instance that becomes the AMI |
+| `scripts/minimal-image` | Installs a minimal image on an empty volume |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
 | `deploy.sh` | Deploys the templates in the right order |
 | `ami.sh` | Builds the AMI of the build servers and clients |
+| `minimal-ami.sh` | Builds an AMI from the packages of a minimal target |
 | `official-image.sh` | Registers the official Gentoo cloud image as an AMI, if you have no base AMI yet |
 | `sources.sh` | Creates the distfiles for the packages in `overlay/` |
 | `external-ca.sh` | Certificate authority for the client certificates of servers outside AWS |
@@ -150,7 +154,7 @@ bash deploy.sh build us-west-2 arm64-base                              # first b
 bash deploy.sh progress us-west-2 arm64-base                           # last steps of the running build
 ```
 
-A waiting job starts one M6g, M7g or M8g Spot Instance of size `large` (2 vCPUs, 8 GiB) for at most 0.05 USD per hour. The first build of 437 packages took 225 minutes on an `m8g.large`, later builds reuse the packages. The server is terminated 15 minutes after the last job. Change it with `INSTANCE_TYPES`, `VCPUS`, `MIN_MEMORY` and `SPOT_MAX_PRICE`.
+A waiting job starts one M6g, M7g or M8g Spot Instance of size `large` (2 vCPUs, 8 GiB) for at most 0.05 USD per hour. The first build of 437 packages took 225 minutes on an `m8g.large`, later builds reuse the packages. `MAKEOPTS="-j2"` in `make.conf` uses both vCPUs. The default of Portage also limits the load, and ninja then started only one job on such a server. The server is terminated 15 minutes after the last job. Change it with `INSTANCE_TYPES`, `VCPUS`, `MIN_MEMORY` and `SPOT_MAX_PRICE`.
 
 T4g is not the default because compiling is a constant load: in unlimited mode the surplus CPU credits are billed in addition to the Spot price, in standard mode the server is slowed down to its baseline. To use it anyway, set `INSTANCE_TYPES=t4g.large BURSTABLE=required` and optionally `CPU_CREDITS=standard`. For the clients T4g is a good choice, they do not compile.
 
@@ -190,7 +194,7 @@ The agent is not in the Gentoo ebuild repository. `overlay/` contains an ebuild 
 
 ```bash
 sudo dnf install -y golang
-bash sources.sh create                # downloads the source and the Go modules, writes the Manifest
+bash sources.sh create                # downloads the sources and the Go modules, writes the Manifest
 bash sources.sh upload                # to the package buckets of the build Regions
 bash deploy.sh config arm64-base      # uploads config/arm64-base and overlay/
 ```
@@ -230,6 +234,73 @@ bash deploy.sh build eu-north-1 amd64-base
 My first amd64 release took 254 minutes on a `large` instance. A first attempt had been stopped by a real Spot interruption after 32 minutes. An amd64 client on a `t3.medium` then updated its 320 packages in 19 minutes without compiling.
 
 Emulation with QEMU is not an option for complete releases. In my test on a `t4g.large`, emulating x86-64 made the `configure` script of bash 50 times slower and compiling single C files 120 to 161 times slower. SQS keeps a job reserved for at most 12 hours.
+
+<a id="minimal"></a>
+
+## Minimal and hardened images
+
+This part is optional. `arm64-minimal` and `amd64-minimal` are targets for a small image that is made for EC2 only: systemd, Portage, the SSM Agent, the CloudWatch agent and a kernel with the drivers of the Nitro System, without initramfs. `arm64-minimal-hardened` and `amd64-minimal-hardened` are the same with the Gentoo profile `hardened` and a hardened kernel.
+
+| Graviton (arm64), T9g | Base image | Minimal | Hardened |
+| --- | --- | --- | --- |
+| Packages | 411 | 163 | 163 |
+| Disk space | 3.6 GB | 0.58 GB | 0.58 GB |
+| Kernel and initramfs | 21.7 + 35.2 MB | 4.2 MB, no initramfs | 4.8 MB, no initramfs |
+| Kernel modules | 587 MB | 1.7 MB | none, cannot be loaded |
+| Start, second one of the instance | 10.4 s | 3.6 s | 4.0 s |
+
+The same AMI starts on Intel and AMD: one kernel for both is at most 0.44 MB larger than separate ones. I tested T9g, T4g, T8i, T3 and T3a, down to the size `nano`.
+
+```bash
+bash sources.sh create && bash sources.sh upload                          # sources of both agents, needs Go
+bash deploy.sh jobs us-west-2 arm64-minimal arm64
+bash deploy.sh config arm64-minimal
+bash deploy.sh servers us-west-2 arm64-minimal ami-0123456789abcdef0      # AMI from section 3
+bash deploy.sh build us-west-2 arm64-minimal
+
+bash deploy.sh client eu-west-1 arm64-minimal ami-0a1b2c3d4e5f67890       # a client from the AMI of section 3 installs the image on a volume
+bash minimal-ami.sh eu-west-1 i-0123456789abcdef0                         # ID of this client, prints the ID of the new AMI
+```
+
+There is one client stack per Region. If you have a client already, use another client Region for this.
+
+The image does not have:
+
+- An SSH server or a password for root. Access is through Session Manager, so the instance needs an instance profile and a way to the SSM endpoints.
+- cloud-init. User data runs once if it is a script. `#cloud-config` is ignored.
+- A compiler. The image installs binary packages of your build servers only. To update it, install `gentoo-client.conf` and the key as on every client.
+- Drivers for a screen or keyboard, NFS, a packet filter, EFA and Nitro Enclaves. Add the options to `kernel/common.config` if you need them.
+
+### Kernel
+
+`kernel/common.config`, `arm64.config` and `amd64.config` name what is needed and why. Everything else is off (`make allnoconfig`). The build server puts them together for exactly the kernel version that it is going to compile. An option that this version does not know, or whose dependencies are missing, is in the build log as `not set: ...`. Look for these lines after the change to a new kernel branch.
+
+To try it yourself, run the script on a Gentoo instance of the same architecture. The result is in `.config`:
+
+```bash
+cd /usr/src/linux && bash /path/to/gentoo-on-aws/kernel/make-config > /dev/null      # with "hardened" as an argument for the hardened kernel
+```
+
+This also works with the sources from kernel.org: I compiled Linux 7.4 with these files and started it on T9g and T8i.
+
+If you build your own kernel for Graviton, keep `CONFIG_GPIO_PL061`. EC2 sends *stop* and *reboot* through this GPIO controller. Without the driver, my T9g ignored the request and EC2 reset it after about four minutes.
+
+### Hardened
+
+The profile `hardened` changes the defaults of GCC. The build server therefore compiles GCC first, and then every package with this compiler. In Dec 2026, Gentoo lists the profile as `stable` for amd64 and as `dev` for arm64, and has no hardened stage3 archive with glibc for arm64.
+
+Do not expect a big difference in the programs: the normal profile `23.0` already compiles everything with stack protector, PIE, full RELRO and, on amd64, CET. `hardened` adds `_FORTIFY_SOURCE=3` instead of 2 and the assertions of libstdc++. For arm64, I added `-mbranch-protection=standard`, so that functions sign their return address on Graviton3 and later: 140,097 functions in the image instead of 1,705. Most of the protection comes from the kernel and from the settings in `sys-apps/ec2-minimal[hardened]`.
+
+The hardened kernel adds `kernel/hardened.config`. It is based on the configuration of `sys-kernel/gentoo-kernel[hardened]` and the recommendations of the [Kernel Self Protection Project](https://kspp.github.io/Recommended_Settings):
+
+- No loadable modules, the few drivers are built in.
+- Lockdown in the mode `confidentiality`: even root cannot load code into the running kernel or read its memory through the usual interfaces.
+- Memory is erased when it is freed, the kernel stack at the end of every system call.
+- No core dumps, no user namespaces, the kernel log only for root.
+
+[kernel-hardening-checker](https://github.com/a13xp0p0v/kernel-hardening-checker) reports 27 instead of 69 open points for amd64, and 32 instead of 74 for arm64. The remaining ones need Clang or SELinux, concern hardware that these instances do not have, or are used by systemd, Portage and the agents.
+
+The hardened image is not suitable for rootless containers, for `perf` and for software with its own kernel module.
 
 ## Servers outside AWS
 
@@ -315,13 +386,14 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Whoever can run commands on a build server can sign packages. Restrict the access to Session Manager and Run Command for these instances.
 - Whoever has `external-ca/ca.key` can issue client certificates that CloudFront accepts. Keep the key offline and use this CA for nothing else.
 - A client certificate allows a server to read all releases and to request the packages in `allowed`. It gives no access to AWS. Use one certificate per server, so you can revoke a single one.
-- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source code of the CloudWatch agent are downloaded over HTTPS without a signature check.
+- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source code of both agents in `overlay/` are downloaded over HTTPS without a signature check.
 
 ## Tested
 
 - Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), arm64 and amd64, including takeover and Spot interruptions.
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
+- Minimal and hardened images in us-west-2 on T9g, T4g, T8i, T3 and T3a with Linux 6.18.68: start, Session Manager, CloudWatch agent, volumes and network interfaces attached and detached at run time, a reboot through EC2, and an update with a new kernel. Larger instance sizes and other families were not tested.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

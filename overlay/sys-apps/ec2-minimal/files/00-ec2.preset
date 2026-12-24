@@ -1,0 +1,13 @@
+enable amazon-ssm-agent.service
+enable ec2-hostname.service
+enable ec2-user-data.service
+enable systemd-networkd.service
+enable systemd-networkd-wait-online.service
+enable systemd-resolved.service
+enable systemd-timesyncd.service
+# not needed on a server without screen, desktop users and containers
+disable getty@.service
+disable systemd-homed.service
+disable systemd-mountfsd.socket
+disable systemd-nsresourced.socket
+disable systemd-userdbd.socket

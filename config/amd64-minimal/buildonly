@@ -1,0 +1,5 @@
+# Packaged, but not installed in the build environment
+sys-kernel/gentoo-kernel
+virtual/dist-kernel
+sys-libs/gcc-runtime
+sys-fs/dosfstools

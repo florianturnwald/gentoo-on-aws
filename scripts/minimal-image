@@ -1,0 +1,123 @@
+#!/bin/bash
+# Installs the minimal image on an empty volume. Runs on a Gentoo client of the same architecture that is bound
+# to a TARGET-minimal release with gentoo-client-sync. Usage: minimal-image /dev/nvme1n1
+set -euo pipefail
+d=${1:?device}; R=/mnt/minimal
+[ -b "$d" ] && [ -z "$(lsblk -no FSTYPE,MOUNTPOINT "$d" | tr -d ' \n')" ] || { echo "$d is not an empty volume"; exit 1; }
+case $(uname -m) in
+  aarch64) arch=arm64 guid=B921B045-1DF0-41C3-AF44-4C6F280D3FAE ;;
+  x86_64)  arch=amd64 guid=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 ;;
+esac
+own=/var/db/repos/own; cd /
+profile=minimal/$arch
+if grep -qE '^TARGET=.*hardened' /etc/gentoo-client.conf; then profile=minimal/hardened/$arch; fi
+# private mounts: no service of this system can keep the new file system busy
+[ -n "${PRIVATE:-}" ] || PRIVATE=1 exec unshare --mount --propagation private "$0" "$@"
+log() { echo "== $(date -u +%T) $*"; }
+export FEATURES="getbinpkg binpkg-request-signature -news"
+# a Gentoo system does not always have this tool, the build server of the target provides the package
+command -v mkfs.vfat >/dev/null || emerge --oneshot --nodeps --getbinpkgonly --usepkgonly --quiet --color=n --ignore-default-opts sys-fs/dosfstools
+
+log "partitions: 64 MiB EFI system partition, the rest is the root file system"
+sfdisk --quiet "$d" <<S
+label: gpt
+size=64MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=esp
+type=$guid, name=root
+S
+udevadm settle
+mkfs.vfat -F 32 -n ESP "${d}p1" >/dev/null
+mkfs.ext4 -q -L root -m 1 "${d}p2"
+uuid=$(blkid -s PARTUUID -o value "${d}p2")
+mkdir -p $R; mount "${d}p2" $R; mkdir -p $R/efi; mount "${d}p1" $R/efi
+
+log "directories, with the same links as on this system"
+mkdir -p $R/usr/{bin,lib,lib64} $R/{dev,proc,sys,run,home,mnt,opt,srv,etc/portage,var/{cache,lib,log,tmp}}
+install -d -m 700 $R/root; install -d -m 1777 $R/tmp $R/var/tmp
+for l in bin sbin lib lib64 usr/sbin; do if [ -L /$l ]; then cp -a /$l $R/$l; else mkdir -p $R/$l; fi; done
+
+log "Portage configuration of the image"
+cat > $R/etc/portage/make.conf <<'C'
+# Minimal image: only binary packages of your own build servers, nothing is compiled here
+CHOST="@CHOST@"
+LC_MESSAGES=C.UTF-8
+BINPKG_FORMAT="gpkg"
+ACCEPT_LICENSE="-* @FREE @BINARY-REDISTRIBUTABLE"
+# Portage downloads with wget by default, the image only has curl
+FETCHCOMMAND="curl -fsSL --retry 3 --connect-timeout 20 -o \"\${DISTDIR}/\${FILE}\" \"\${URI}\""
+RESUMECOMMAND="curl -fsSL --retry 3 --connect-timeout 20 -C - -o \"\${DISTDIR}/\${FILE}\" \"\${URI}\""
+# These files are never installed, not with updates either
+INSTALL_MASK="
+/usr/include /usr/lib*/*.a /usr/lib*/*.la /usr/lib*/pkgconfig /usr/share/pkgconfig /usr/lib*/cmake /usr/share/cmake
+/usr/share/doc /usr/share/man /usr/share/info /usr/share/gtk-doc /usr/share/locale /usr/share/i18n /usr/lib64/gconv
+/usr/share/bash-completion /usr/share/zsh /usr/share/fish /usr/share/aclocal /usr/share/gettext /usr/share/zoneinfo/right /usr/share/zoneinfo/posix
+/usr/share/misc/magic /usr/lib*/libncurses++* /usr/lib*/libgnutlsxx* /usr/lib*/libgmpxx* /usr/bin/eu-* /usr/bin/pzstd
+/usr/share/terminfo -/usr/share/terminfo/*/ansi -/usr/share/terminfo/*/dumb -/usr/share/terminfo/*/linux -/usr/share/terminfo/*/screen* -/usr/share/terminfo/*/tmux* -/usr/share/terminfo/*/vt?00 -/usr/share/terminfo/*/vt220 -/usr/share/terminfo/*/xterm*
+/usr/lib/udev/hwdb.d
+/usr/lib/python*/test /usr/lib/python*/idlelib /usr/lib/python*/tkinter /usr/lib/python*/turtledemo /usr/lib/python*/config-* *.opt-2.pyc
+/usr/src -/usr/src/linux-*/arch/*/boot -/usr/src/linux-*/.config -/usr/src/linux-*/System.map -/usr/src/linux-*/include/config/kernel.release
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-config-wizard
+"
+C
+sed -i "s/@CHOST@/$(portageq envvar CHOST)/" $R/etc/portage/make.conf
+ln -sfn $own/profiles/$profile $R/etc/portage/make.profile
+mkdir -p $R/etc/portage/profile
+cat > $R/etc/portage/profile/package.provided <<'P'
+# glibc wants locale-gen, and with it Perl and the compiler. The image has one ready locale and never creates others
+sys-apps/locale-gen-9999
+P
+INSTALL_MASK=$(. $R/etc/portage/make.conf; set -f; echo $INSTALL_MASK); export INSTALL_MASK
+ln -sfn $own/profiles/$profile /etc/portage/make.profile
+
+log "packages"
+# the kernel package would call installkernel of this system, with its GRUB and dracut
+printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/installkernel; chmod 755 /usr/local/bin/installkernel
+trap 'rm -f /usr/local/bin/installkernel' EXIT
+E=(emerge --root=$R --getbinpkgonly --usepkgonly --with-bdeps=n --quiet --color=n --ignore-default-opts)
+"${E[@]}" --oneshot sys-apps/baselayout
+"${E[@]}" @system
+"${E[@]}" app-admin/amazon-cloudwatch-agent app-admin/amazon-ssm-agent app-admin/sudo app-crypt/gnupg net-misc/curl \
+  sys-apps/ec2-minimal sys-apps/iproute2 sys-apps/portage sys-apps/systemd sys-kernel/gentoo-kernel sys-kernel/installkernel sys-libs/gcc-runtime
+"${E[@]}" --oneshot app-eselect/eselect-pinentry      # the first update would add it
+install -m 755 /usr/local/sbin/gentoo-client-sync $R/usr/local/sbin/ 2>/dev/null || { mkdir -p $R/usr/local/sbin; install -m 755 /usr/local/sbin/gentoo-client-sync $R/usr/local/sbin/; }
+
+log "settings"
+cat > $R/etc/fstab <<F
+PARTUUID=$uuid / ext4 noatime,x-systemd.growfs 0 1
+# mounted when it is used, no check at the start: there is no fsck.vfat in the image
+PARTUUID=$(blkid -s PARTUUID -o value "${d}p1") /efi vfat umask=0077,noauto,x-systemd.automount,x-systemd.idle-timeout=2min 0 0
+F
+echo LANG=C.UTF-8 > $R/etc/locale.conf
+mkdir -p $R/usr/lib/locale; localedef --no-archive -c -i C -f UTF-8 $R/usr/lib/locale/C.utf8      # the only locale of the image
+ln -sfn ../usr/share/zoneinfo/UTC $R/etc/localtime
+ln -sfn ../run/systemd/resolve/stub-resolv.conf $R/etc/resolv.conf
+echo uninitialized > $R/etc/machine-id
+sed -i 's/^root:[^:]*:/root:*:/' $R/etc/shadow
+mkdir -p $R/etc/kernel; echo gentoo > $R/etc/kernel/entry-token
+# the hardened kernel writes no core dumps, so systemd cannot set up its handler for them
+if [[ $profile == */hardened/* ]]; then mkdir -p $R/etc/sysctl.d; ln -s /dev/null $R/etc/sysctl.d/50-coredump.conf; fi
+# systemd asks the console for its type and size and waits a third of a second for each answer. Nobody answers
+# on the serial console of EC2, so the values are fixed here
+tty=; for t in console ttyS0; do tty+=" systemd.tty.term.$t=vt220 systemd.tty.rows.$t=24 systemd.tty.columns.$t=80"; done
+echo "root=PARTUUID=$uuid rootfstype=ext4 ro console=ttyS0,115200n8 nvme_core.io_timeout=4294967295 systemd.firstboot=no$tty" > $R/etc/kernel/cmdline
+ldconfig -r $R
+systemctl --root=$R preset-all 2>&1 | grep -v 'Created symlink\|Removed' || true
+
+log "boot loader and kernel, in the same way as with a kernel update"
+for m in dev proc sys; do mount --rbind /$m $R/$m; mount --make-rslave $R/$m; done
+v=$(cat $R/usr/src/linux-*/include/config/kernel.release); i=$(find $R/usr/src/linux-$v/arch -name vmlinuz.efi -o -name bzImage | head -1); [ -n "$i" ]
+chroot $R bootctl install --no-variables --esp-path=/efi --graceful 2>&1 | grep -v '^Created' || true
+printf 'timeout 0\n' > $R/efi/loader/loader.conf
+if [ -d "$R/lib/modules/$v/kernel" ]; then chroot $R depmod "$v"; fi      # the hardened kernel has no modules
+chroot $R kernel-install add "$v" "${i#$R}"
+ls $R/efi/loader/entries/*.conf >/dev/null
+umount -R -l $R/{dev,proc,sys}
+find $R/efi -type f -printf '%s %P\n'; cat $R/efi/loader/entries/*.conf
+
+log "clean up"
+rm -rf $R/var/cache/* $R/var/log/* $R/var/tmp/* $R/tmp/* $R/root/.[a-z]* $R/etc/ssh/ssh_host_*
+echo "packages: $(ls -d $R/var/db/pkg/*/*/ | wc -l), files: $(find $R -xdev -type f | wc -l), used: $(df -m $R | awk 'END{print $3}') MB"
+missing=$(find $R/usr/bin $R/usr/lib $R/usr/lib64 $R/usr/libexec $R/opt -xdev -type f \( -perm -u+x -o -name '*.so*' \) -print0 | xargs -0 -n 50 scanelf -qBF '%n#F' 2>/dev/null | tr ',' '\n' | sort -u | while read -r l; do [ -z "$l" ] || [ -n "$(find $R/usr/lib $R/usr/lib64 $R/usr/libexec -name "$l" -print -quit)" ] || echo "$l"; done)
+echo "missing libraries: ${missing:-none}"
+echo "kernel: $v"
+umount $R/efi $R; e2fsck -fn "${d}p2" | tail -1
+log "done, the volume can become a snapshot"

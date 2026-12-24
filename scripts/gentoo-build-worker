@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build worker for one target. Takes jobs from SQS, builds in a clean stage3 chroot, signs and publishes to S3.
 # Needs /etc/gentoo-build.conf: TARGET BUCKET QUEUE_URL SECRET_ID TABLE AWS_DEFAULT_REGION
-# Target configuration in s3://BUCKET/config/TARGET/: target.conf (STAGE3, PROFILE), portage/, world, buildonly, allowed, overlay/
+# Target configuration in s3://BUCKET/config/TARGET/: target.conf (STAGE3, PROFILE), portage/, world, buildonly, allowed, overlay/, kernel/
 set -euo pipefail
 . "${CONF:-/etc/gentoo-build.conf}"
 export AWS_DEFAULT_REGION AWS_PAGER="" LC_ALL=C.UTF-8
@@ -169,6 +169,28 @@ publish() { # BUILD
   state "BUILD#$b" ok "$b"; state CURRENT ok "$b"
 }
 
+hardened_compiler() { # a stage3 without the hardened profile has the usual compiler, and it must not build anything of the release
+  local gcc
+  in_chroot FEATURES=-buildpkg emerge --oneshot --onlydeps --usepkg --quiet-build=y --color=n sys-devel/gcc
+  in_chroot emerge --oneshot --usepkg --buildpkg --binpkg-respect-use=y --quiet-build=y --color=n sys-devel/gcc
+  gcc=$(ls "$C/etc/env.d/gcc" | grep -v '^config-' | sort -V | tail -1)
+  in_chroot gcc-config "$gcc"
+  in_chroot gcc -v 2>&1 | grep 'Gentoo Hardened' || fail "$gcc has no hardened defaults"
+}
+
+kernel_config() { # puts the parts in kernel/ together, for exactly the kernel version that is going to be compiled
+  local cpv ebuild d variant=() saved="$C/etc/portage/savedconfig/sys-kernel/gentoo-kernel"
+  case $PROFILE in */hardened|*/hardened/*) variant=(hardened) ;; esac
+  cpv=$(in_chroot portageq best_visible / ebuild sys-kernel/gentoo-kernel); [ -n "$cpv" ] || { fail "no visible kernel package"; return 1; }
+  ebuild=/var/db/repos/gentoo/sys-kernel/gentoo-kernel/${cpv#*/}.ebuild
+  in_chroot ebuild "$ebuild" clean prepare >/dev/null
+  d=$(cd "$C" && find "var/tmp/portage/$cpv/work" -maxdepth 2 -name Kconfig -path '*/linux-*' -printf '%h\n' | head -1); [ -n "$d" ] || { fail "no kernel sources"; return 1; }
+  rm -rf "$C/root/kernel"; cp -R "$W/config/kernel" "$C/root/kernel"; mkdir -p "${saved%/*}"
+  log "kernel configuration for $cpv"
+  in_chroot bash -c 'cd "$1" && shift && bash /root/kernel/make-config "$@"' - "/$d" ${variant[@]+"${variant[@]}"} > "$saved"
+  in_chroot ebuild "$ebuild" clean >/dev/null
+}
+
 build() { # PACKAGE (empty: scheduled build with a new repository snapshot)
   local cur="" b extra
   b="$(date -u +%Y%m%dT%H%M%SZ)-$TARGET"; started=$(date -u +%FT%TZ); SECONDS=0
@@ -195,12 +217,14 @@ build() { # PACKAGE (empty: scheduled build with a new repository snapshot)
   in_chroot eselect profile set "$PROFILE"
   write_index
   cat "$W/config/world" "$W/requested" | grep -Ev '^ *(#|$)' | sort -u > "$C/var/lib/portage/world"
+  case $PROFILE in */hardened|*/hardened/*) hardened_compiler ;; esac
   # every installed package is replaced, so nothing in the release comes from the stage3 archive
   in_chroot emerge --emptytree --usepkg --buildpkg --binpkg-respect-use=y --binpkg-changed-deps=y \
     --with-bdeps=y --quiet-build=y --color=n @world
   mapfile -t extra < <(grep -Ev '^ *(#|$)' "$W/config/buildonly" 2>/dev/null || true)
   if [ ${#extra[@]} -gt 0 ]; then      # packaged but not installed here, only their build dependencies are
     in_chroot emerge --onlydeps --onlydeps-with-rdeps=n --usepkg --buildpkg --quiet-build=y --color=n "${extra[@]}"
+    if [ -s "$W/config/kernel/make-config" ]; then kernel_config; fi
     in_chroot emerge --buildpkgonly --nodeps --usepkg --quiet-build=y --color=n "${extra[@]}"
   fi
   # keep only packages that this repository state still knows

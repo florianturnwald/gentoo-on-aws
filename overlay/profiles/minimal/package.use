@@ -1,0 +1,15 @@
+# USE flags of the minimal targets. The clients read this file through the profile, "deploy.sh config" copies it for the build servers
+# systemd-boot starts the kernel directly, there is no GRUB and no initramfs
+sys-apps/systemd boot curl tpm -gcrypt -libarchive -pcre
+sys-kernel/installkernel systemd-boot -dracut -grub
+sys-kernel/gentoo-kernel savedconfig -initramfs
+# fewer dependencies in the image
+app-admin/sudo -sendmail
+app-crypt/gnupg -smartcard -tofu
+dev-lang/python -ensurepip -gdbm -ncurses -readline -sqlite
+dev-libs/elfutils -debuginfod
+sys-apps/iproute2 minimal -elf -iptables
+sys-apps/portage -rsync-verify
+sys-auth/pambase -passwdqc
+sys-libs/pam -berkdb
+sys-devel/binutils -debuginfod

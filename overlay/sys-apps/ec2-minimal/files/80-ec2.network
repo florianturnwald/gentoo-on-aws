@@ -1,0 +1,17 @@
+# Every network interface of the instance, IPv4 and IPv6
+[Match]
+Type=ether
+Kind=!*
+
+[Network]
+DHCP=yes
+# the VPC assigns the addresses, so there is nothing to detect. Saves about a second at the start
+IPv6DuplicateAddressDetection=0
+
+[DHCPv4]
+UseDomains=yes
+# ec2-hostname.service sets the host name
+UseHostname=no
+
+[DHCPv6]
+UseHostname=no

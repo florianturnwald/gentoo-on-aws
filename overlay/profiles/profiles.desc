@@ -1,0 +1,5 @@
+# arch	path	status
+amd64	minimal/amd64	exp
+amd64	minimal/hardened/amd64	exp
+arm64	minimal/arm64	exp
+arm64	minimal/hardened/arm64	exp

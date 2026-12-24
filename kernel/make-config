@@ -1,0 +1,24 @@
+#!/bin/bash
+# Creates the kernel configuration of the minimal targets from the fragments in this directory.
+# The build servers run it in the sources of the kernel version that they are going to compile.
+# To try it yourself, on a system of the same architecture: cd /usr/src/linux && bash /path/to/kernel/make-config [hardened] > /dev/null
+# The result is in .config and on the standard output
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+case $(uname -m) in
+  # all workarounds for CPU errata and all CPU mitigations that this kernel version knows
+  aarch64) arch=arm64; grep -hoP '^config \K(ARM64_ERRATUM|ARM64_WORKAROUND)_\w+' arch/arm64/Kconfig | sed 's/.*/CONFIG_&=y/' > "$tmp" ;;
+  x86_64)  arch=amd64; grep -hoP '^config \KMITIGATION_\w+' arch/x86/Kconfig | sed 's/.*/CONFIG_&=y/' > "$tmp" ;;
+esac
+files=("$here/common.config" "$here/$arch.config")
+case ${1:-} in
+  hardened) files+=("$here/hardened.config" "$here/hardened-$arch.config") ;;
+  ?*) echo "Usage: $0 [hardened]" >&2; exit 1 ;;
+esac
+# the last value of an option counts
+awk '/^# CONFIG_.* is not set/{n=$2} /^CONFIG_/{split($0,a,"="); n=a[1]} n{v[n]=$0; n=""} END{for (i in v) print v[i]}' "${files[@]}" | sort >> "$tmp"
+make -s KCONFIG_ALLCONFIG="$tmp" allnoconfig >&2
+# a requested option without its dependencies is missing in the result, so name it
+grep '^CONFIG_' "$tmp" | grep -v '^CONFIG_\(ARM64_ERRATUM\|ARM64_WORKAROUND\|MITIGATION\)_' | grep -vxFf .config | sed 's/^/not set: /' >&2 || true
+echo "$(grep -c '=y$' .config) built in, $(grep -c '=m$' .config || true) modules" >&2
+cat .config
