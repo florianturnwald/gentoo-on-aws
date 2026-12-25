@@ -262,6 +262,8 @@ bash deploy.sh client eu-west-1 arm64-minimal ami-0a1b2c3d4e5f67890       # a cl
 bash minimal-ami.sh eu-west-1 i-0123456789abcdef0                         # ID of this client, prints the ID of the new AMI
 ```
 
+The build worker is part of the AMI for build servers. If you built this AMI before Dec 25, 2026, build it again with the current scripts (section 3) before you deploy the servers of these targets. An older worker does not put the kernel configuration together.
+
 There is one client stack per Region. If you have a client already, use another client Region for this.
 
 The image does not have:
