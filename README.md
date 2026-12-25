@@ -25,6 +25,9 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 3. [Gentoo build server and binhost on AWS](https://repost.aws/articles/AR2TlD57KIS-yaakIlmm4RwA/gentoo-build-server-binhost-on-aws-example-graviton-spot-two-build-regions-ssm-only)
 4. [Adding an amd64 target](https://repost.aws/articles/ARApvbBCgbTou1pQl9MmEAmQ/gentoo-build-server-binhost-on-aws-adding-an-amd64-target-example-spot-standby-region-ssm-only)
 5. [Your own ebuilds, with the CloudWatch agent as the example](https://repost.aws/articles/ARHIgVwzgdRlG5XM-qKsQExA/your-own-ebuilds-on-the-gentoo-build-server-on-aws-example-cloudwatch-agent-arm64-and-amd64-ipv6-only)
+6. [Servers outside AWS with CloudFront and client certificates](https://repost.aws/articles/ARRXdU-eHFTFO4SSA_Gbh6sA/gentoo-build-server-binhost-on-aws-access-for-on-premises-clients-example-cloudfront-client-certificates-package-requests)
+
+The re:Post Selection [Gentoo on AWS](https://repost.aws/selections/KPc9iTlkKGS3CSWLFDylrl2g/gentoo-on-aws-base-ami-build-server-signed-binary-packages-amd64-your-own-ebuilds-and-servers-outside-aws) lists the articles together with the documentation behind them.
 
 ## How it works
 
@@ -267,7 +270,7 @@ There is one client stack per Region. If you have a client already, use another 
 
 The image does not have:
 
-- An SSH server or a password for root. Access is through Session Manager, so the instance needs an instance profile and a way to the SSM endpoints.
+- An SSH server or a password for root. Access is through Session Manager, so the instance needs an instance profile and a way to the SSM endpoints. In the subnets of the client VPCs, which reach the internet only over IPv6, set `UseDualStackEndpoint` for the SSM Agent in the user data, as `cloudformation/05-client.yaml` does. Without it, the instance does not appear in Session Manager.
 - cloud-init. User data runs once if it is a script. `#cloud-config` is ignored.
 - A compiler. The image installs binary packages of your build servers only. To update it, install `gentoo-client.conf` and the key as on every client.
 - Drivers for a screen or keyboard, NFS, a packet filter, container networking, tracing, EFA and Nitro Enclaves. Add the options to `kernel/common.config` if you need them.
@@ -305,7 +308,7 @@ The hardened image is not suitable for rootless containers, for `perf` and for s
 
 ## Servers outside AWS
 
-This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
+This part is optional. A server in your data center or at another provider can use the same packages over the internet. `cloudformation/06-external-access.yaml` puts CloudFront in front of the replica bucket of one client Region. CloudFront accepts a connection only from a server that presents a client certificate of your own certificate authority (mutual TLS). Bucket and build table stay closed to the internet: CloudFront signs its requests with origin access control (OAC), the bucket lets this one distribution read `releases/`, and a package request goes to a Lambda function in the client VPC, which writes it into the build table.
 
 The animation shows the setup so far, what this part adds, and the way of a requested package:
 
@@ -355,8 +358,8 @@ bash deploy.sh revoke eu-west-1 SERIAL           # on the machine with the AWS C
 
 - `gentoo-client-sync` replaces the binhost configuration (`binrepos.conf`) and the Gentoo ebuild repository of the server. After that, Portage installs only packages from your release. Test this on a server that you can restore.
 - The server needs name resolution and outbound HTTPS (TCP 443) over IPv4 or IPv6. It needs no inbound rule and no AWS credentials.
-- Without a valid certificate CloudFront closes the connection, there is no HTTP status. curl reports `Error in the HTTP2 framing layer` or a timeout: in my tests, it took up to 30 seconds until an invalid certificate was refused.
-- A revoked certificate was refused about one minute after `deploy.sh revoke`.
+- Without a valid certificate CloudFront closes the connection, so there is no HTTP status. curl reports `Error in the HTTP2 framing layer` or a timeout: in my tests, it took up to 30 seconds until an invalid certificate was refused.
+- A revoked certificate was refused about one minute after `deploy.sh revoke`. You can also add the serial number in the CloudFront console, under *Functions* and *KeyValueStores*: in lower case, without colons and leading zeros, with the value `revoked`.
 - With the address `cloudfront.net` CloudFront also accepts TLS 1.0 and 1.1. The scripts ask for TLS 1.2 or higher. A higher minimum on the side of CloudFront needs your own domain name and certificate.
 
 I tested this with a server in a VPC of its own in eu-central-1 (`cloudformation/test-external-server.yaml`). It reached CloudFront over IPv4 and IPv6 and installed 315 packages in 19 minutes without compiling. It requested `app-misc/tmux`, the release with the package was available 27 minutes later. CloudFront refused a connection without a certificate, with a certificate of another CA, with an expired and with a revoked certificate. A valid certificate from a country that was not on the list got a 403. The bucket and the function URL answered a request without CloudFront with 403. After I had removed the permission of CloudFront on the first bucket, the releases still arrived from the second one. The request metric of CloudFront did not count 100 attempts without a certificate.
