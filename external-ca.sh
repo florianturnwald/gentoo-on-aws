@@ -12,7 +12,8 @@ serial() { openssl x509 -in "$1" -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' |
 
 case ${1:-} in
   create)
-    [ ! -e "$DIR/ca.key" ] || die "$DIR/ca.key already exists. A new CA would invalidate all certificates."
+    # openssl leaves an empty file if the two passphrases differ, so only a file with content counts
+    [ ! -s "$DIR/ca.key" ] || die "$DIR/ca.key already exists. A new CA would invalidate all certificates."
     umask 077; mkdir -p "$DIR"
     echo '*' > "$DIR/.gitignore"      # Git never sees the key
     mapfile -t p < <(pass passout)

@@ -247,7 +247,6 @@ This part is optional. `arm64-minimal` and `amd64-minimal` are targets for a sma
 | Disk space | 3.6 GB | 0.58 GB | 0.58 GB |
 | Kernel and initramfs | 21.7 + 35.2 MB | 4.2 MB, no initramfs | 4.8 MB, no initramfs |
 | Kernel modules | 587 MB | 1.7 MB | none, cannot be loaded |
-| Start, second one of the instance | 10.4 s | 3.6 s | 4.0 s |
 
 The same AMI starts on Intel and AMD: one kernel for both is at most 0.44 MB larger than separate ones. I tested T9g, T4g, T8i, T3 and T3a, down to the size `nano`.
 
@@ -271,7 +270,7 @@ The image does not have:
 - An SSH server or a password for root. Access is through Session Manager, so the instance needs an instance profile and a way to the SSM endpoints.
 - cloud-init. User data runs once if it is a script. `#cloud-config` is ignored.
 - A compiler. The image installs binary packages of your build servers only. To update it, install `gentoo-client.conf` and the key as on every client.
-- Drivers for a screen or keyboard, NFS, a packet filter, EFA and Nitro Enclaves. Add the options to `kernel/common.config` if you need them.
+- Drivers for a screen or keyboard, NFS, a packet filter, container networking, tracing, EFA and Nitro Enclaves. Add the options to `kernel/common.config` if you need them.
 
 ### Kernel
 
@@ -302,7 +301,7 @@ The hardened kernel adds `kernel/hardened.config`. It is based on the configurat
 
 [kernel-hardening-checker](https://github.com/a13xp0p0v/kernel-hardening-checker) reports 27 instead of 69 open points for amd64, and 32 instead of 74 for arm64. The remaining ones need Clang or SELinux, concern hardware that these instances do not have, or are used by systemd, Portage and the agents.
 
-The hardened image is not suitable for rootless containers, for `perf` and for software with its own kernel module.
+The hardened image is not suitable for rootless containers, for `perf` and for software with its own kernel module. Use the base image for them.
 
 ## Servers outside AWS
 
@@ -395,7 +394,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Complete setup with two build Regions (us-west-2, eu-north-1) and three client Regions (us-east-1, eu-west-1, ap-south-1), arm64 and amd64, including takeover and Spot interruptions.
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
-- Minimal and hardened images in us-west-2 on T9g, T4g, T8i, T3 and T3a with Linux 6.18.68: start, Session Manager, CloudWatch agent, volumes and network interfaces attached and detached at run time, a reboot through EC2, and an update with a new kernel. Larger instance sizes and other families were not tested.
+- Minimal and hardened images in us-west-2 with Linux 6.18.68: start and a reboot through EC2 on T9g, T4g, T8i, T3 and T3a, volumes and network interfaces attached and detached at run time on T9g, T8i and T3a, Session Manager and the CloudWatch agent on T9g and T8i, and updates with a new kernel. Larger instance sizes and other families were not tested.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.
