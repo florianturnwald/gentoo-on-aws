@@ -26,6 +26,8 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 4. [Adding an amd64 target](https://repost.aws/articles/ARApvbBCgbTou1pQl9MmEAmQ/gentoo-build-server-binhost-on-aws-adding-an-amd64-target-example-spot-standby-region-ssm-only)
 5. [Your own ebuilds, with the CloudWatch agent as the example](https://repost.aws/articles/ARHIgVwzgdRlG5XM-qKsQExA/your-own-ebuilds-on-the-gentoo-build-server-on-aws-example-cloudwatch-agent-arm64-and-amd64-ipv6-only)
 6. [Servers outside AWS with CloudFront and client certificates](https://repost.aws/articles/ARRXdU-eHFTFO4SSA_Gbh6sA/gentoo-build-server-binhost-on-aws-access-for-on-premises-clients-example-cloudfront-client-certificates-package-requests)
+7. [A minimal image with your own kernel](https://repost.aws/articles/ARmiuWuj2bSN-Ilw1vRw0lxQ/a-minimal-gentoo-image-for-ec2-with-your-own-kernel-example-t9g-t8i-and-t3a-no-initramfs-ssm-only)
+8. [Gentoo Hardened](https://repost.aws/articles/AR5ulSuKopTiu0W9PmZPyutw/gentoo-hardened-on-ec2-example-t9g-t8i-and-t3a-kernel-with-lockdown-and-without-modules-ssm-only)
 
 The re:Post Selection [Gentoo on AWS](https://repost.aws/selections/KPc9iTlkKGS3CSWLFDylrl2g/gentoo-on-aws-base-ami-build-server-signed-binary-packages-amd64-your-own-ebuilds-and-servers-outside-aws) lists the articles together with the documentation behind them.
 
@@ -449,7 +451,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
 - Minimal and hardened images in us-west-2 with Linux 6.18.68: start and a reboot through EC2 on T9g, T4g, T8i, T3 and T3a, volumes and network interfaces attached and detached at run time on T9g, T8i and T3a, Session Manager and the CloudWatch agent on T9g and T8i, and updates with a new kernel. Larger instance sizes and other families were not tested.
-- Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart and the way back with `withdraw`. The removal of old releases, the check in a second build Region, and the checks for `amd64` and the minimal targets were only simulated.
+- Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart, the way back with `withdraw`, and the mail of the alarm. In eu-north-1: the check after a takeover of `arm64-base`, and check and build of `amd64-base` with a client that updates by the timer. With `arm64-minimal` and `arm64-minimal-hardened` in us-west-2: a new kernel by the timer and the way back. The removal of old releases was only simulated.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.
