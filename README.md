@@ -239,6 +239,16 @@ bash deploy.sh withdraw us-west-2 arm64-base
 
 Clients that wait do not install the withdrawn release. It stays in the bucket until you delete it. Clients that already have it go back with their next update, as far as Portage allows it: glibc, for example, refuses an older version. If the kernel is affected, the client needs a restart, with `AUTO_REBOOT=yes` or `gentoo-client-update reboot`. Mask the faulty version in `config/TARGET/portage/package.mask` before the next build, otherwise the next release contains it again.
 
+**SSM Agent and `AWS-UpdateSSMAgent`.** If you use Quick Setup or the automatic agent update of Fleet Manager, Systems Manager runs this document every two weeks on your instances. Gentoo is not among the operating systems that it supports. As soon as there is a newer agent, the document stops the running one and then fails, because its package for Linux needs `rpm`. The agent stays stopped, and Session Manager is the only access to the instance. The AMI from `ami.sh prepare` and the package from `overlay/` therefore set `UpheldBy=multi-user.target` for the agent, so systemd starts it again after every stop. The document still ends with `Failed`. For an instance from an older AMI:
+
+```bash
+sudo mkdir -p /etc/systemd/system/amazon-ssm-agent.service.d
+printf '[Install]\nUpheldBy=multi-user.target\n' | sudo tee /etc/systemd/system/amazon-ssm-agent.service.d/upheld.conf
+sudo systemctl enable amazon-ssm-agent
+```
+
+The base AMI keeps the version of the agent that it was built with. In the minimal images, the agent is a package from `overlay/`. For a new version, rename the ebuild and update its Manifest.
+
 <a id="your-own-packages-amazon-cloudwatch-agent"></a>
 
 ## Your own packages: CloudWatch agent
@@ -452,6 +462,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
 - Minimal and hardened images in us-west-2 with Linux 6.18.68: start and a reboot through EC2 on T9g, T4g, T8i, T3 and T3a, volumes and network interfaces attached and detached at run time on T9g, T8i and T3a, Session Manager and the CloudWatch agent on T9g and T8i, and updates with a new kernel. Larger instance sizes and other families were not tested.
 - Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart, the way back with `withdraw`, and the mail of the alarm. In eu-north-1: the check after a takeover of `arm64-base`, and check and build of `amd64-base` with a client that updates by the timer. With `arm64-minimal` and `arm64-minimal-hardened` in us-west-2: a new kernel by the timer and the way back. The removal of old releases was only simulated.
+- The protection of the SSM Agent against `AWS-UpdateSSMAgent` in us-west-2 on arm64: with the base AMI from `ami.sh prepare`, with an update of a minimal client to the new package, and with a new minimal AMI.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

@@ -32,6 +32,17 @@ echo "== name resolution"
 mkdir -p "$R/etc/systemd/resolved.conf.d"
 printf '[Resolve]\nFallbackDNS=\n' > "$R/etc/systemd/resolved.conf.d/no-fallback.conf"
 
+echo "== SSM Agent"
+# AWS-UpdateSSMAgent stops the agent and then fails, because it needs rpm. State Manager can run this document on all
+# instances of an account. With UpheldBy= systemd starts the agent again after every stop. --root: only the files are
+# changed, this instance has to be able to stop its agent below
+mkdir -p "$R/etc/systemd/system/amazon-ssm-agent.service.d"
+printf '[Install]\nUpheldBy=multi-user.target\n' > "$R/etc/systemd/system/amazon-ssm-agent.service.d/upheld.conf"
+systemctl --root="${R:-/}" enable amazon-ssm-agent.service
+for d in wants upholds; do
+  [ -L "$R/etc/systemd/system/multi-user.target.$d/amazon-ssm-agent.service" ] || { echo "the SSM Agent is not enabled ($d)"; exit 1; }
+done
+
 echo "== clean up"
 rm -rf "$R"/var/cache/distfiles/* "$R"/var/cache/binpkgs/* "$R"/var/tmp/portage/* "$R/var/log/gentoo-ami-prepare.log" "$R/var/log/gentoo-first-boot.log" "$R/var/lib/gentoo-first-boot"
 rm -f "$R"/etc/ssh/ssh_host_* "$R"/root/.bash_history "$R"/var/lib/dhcpcd/*
@@ -42,5 +53,6 @@ truncate -s 0 "$R/etc/machine-id"       # empty: every instance gets its own ID
 # session also the role and the session name, which is often a mail address. It creates them again at the next start.
 # The journals can contain the same, also those of the instances that the base AMI was built on
 systemd-run --quiet --on-active=30 --timer-property=AccuracySec=1s /bin/bash -c \
-  "systemctl stop amazon-ssm-agent; rm -rf $R/var/lib/amazon/ssm/* $R/var/log/amazon/ssm/* $R/var/log/journal/* $here; systemctl poweroff"
+  "systemctl disable --now amazon-ssm-agent; rm -rf $R/var/lib/amazon/ssm/* $R/var/log/amazon/ssm/* $R/var/log/journal/* $here
+  systemctl --root=${R:-/} enable amazon-ssm-agent && systemctl poweroff"
 echo "Ready. The instance stops in 30 seconds."
