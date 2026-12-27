@@ -1,0 +1,358 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - optional: daily check for new stable versions, starts a build only if a package of the current release is affected'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Build target
+        Parameters:
+          - Target
+          - Architecture
+          - ActiveRegion
+      - Label:
+          default: Check
+        Parameters:
+          - CheckExpression
+          - CheckState
+          - AlarmEmail
+          - LogRetentionDays
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  Target:
+    Description: 'Build target, needs the stack gentoo-jobs-TARGET in this Region and a first release'
+    Type: String
+    Default: arm64-base
+    AllowedPattern: '[a-z0-9][a-z0-9-]{1,30}'
+  Architecture:
+    Description: 'CPU architecture of the build target, selects the feed'
+    Type: String
+    Default: arm64
+    AllowedValues: [arm64, amd64]
+  ActiveRegion:
+    Description: 'Region that builds this target in normal operation. The check runs in both build Regions, only the owner sends jobs.'
+    Type: String
+    AllowedPattern: '[a-z]{2}(-[a-z]+)+-[0-9]'
+  CheckExpression:
+    Description: 'When the check runs (UTC). Gentoo asks for at most one synchronization per day, and the daily snapshot is ready shortly after 00:45.'
+    Type: String
+    Default: cron(15 4 * * ? *)
+  CheckState:
+    Description: 'DISABLED keeps the function for manual checks'
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  AlarmEmail:
+    Description: 'Optional e-mail address, used if the check fails'
+    Type: String
+    Default: ''
+  LogRetentionDays:
+    Description: 'Days until CloudWatch Logs deletes the results of the checks'
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  CheckLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/gentoo-updates-${Target}'
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-updates
+
+  CheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        # network interfaces in the VPC and the log
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: check-for-updates
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadIndexOfTheRelease
+                Effect: Allow
+                Action: 's3:GetObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/releases/${Target}/CURRENT'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+                  - Fn::Sub:
+                      - '${BucketArn}/releases/${Target}/*/packages/Packages'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: ReadOwnerAndKnownVersions
+                Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'owner#${Target}', !Sub 'updates#${Target}']
+              - Sid: RememberVersions
+                Effect: Allow
+                Action: 'dynamodb:PutItem'
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
+                Condition:
+                  'ForAllValues:StringEquals':
+                    'dynamodb:LeadingKeys': [!Sub 'updates#${Target}']
+              - Sid: SendBuildJob
+                Effect: Allow
+                Action: 'sqs:SendMessage'
+                Resource:
+                  Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue-Arn'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-updates
+
+  CheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CheckLogs
+    Properties:
+      FunctionName: !Sub 'gentoo-updates-${Target}'
+      Description: !Sub 'Compares the stable versions of Gentoo with the current release of ${Target}'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt CheckRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      # In the build VPC: bucket, table and queue are closed for everything outside of it. The feed is read over IPv6.
+      VpcConfig:
+        Ipv6AllowedForDualStack: true
+        SubnetIds:
+          - !ImportValue Gentoo-Private-SubnetA
+          - !ImportValue Gentoo-Private-SubnetB
+        SecurityGroupIds:
+          - !ImportValue Gentoo-SG-Build
+      Environment:
+        Variables:
+          TARGET: !Ref Target
+          ARCH: !Ref Architecture
+          HOME_REGION: !Ref ActiveRegion
+          FEED: !Sub 'https://packages.gentoo.org/arches/${Architecture}/stable.atom'
+          BUCKET: !ImportValue Gentoo-Package-Bucket
+          QUEUE_URL:
+            Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue'
+      Code:
+        ZipFile: |
+          import json, os, re, time, urllib.request, xml.etree.ElementTree as ET, boto3
+          E = os.environ
+          T, ME = E["TARGET"], E["AWS_REGION"]
+          table = boto3.resource("dynamodb").Table("gentoo-builds")
+          s3, sqs = boto3.client("s3"), boto3.client("sqs")
+          ATOM = "{http://www.w3.org/2005/Atom}"
+          VERSION = r"(\d+(?:\.\d+)*)([a-z]?)((?:_(?:alpha|beta|pre|rc|p)\d*)*)(?:-r(\d+))?"
+          CPV = re.compile(rf"([\w+.-]+/[\w+-]+)-({VERSION})")
+          ORDER = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "p": 1}
+
+          def compare(a, b):  # the version comparison of the Package Manager Specification
+              x, y = re.fullmatch(VERSION, a), re.fullmatch(VERSION, b)
+              sign = lambda p, q: (p > q) - (p < q)
+              n, m = x[1].split("."), y[1].split(".")
+              c = sign(int(n[0]), int(m[0]))
+              for p, q in zip(n[1:], m[1:]):
+                  if c:
+                      break
+                  c = sign(p.rstrip("0"), q.rstrip("0")) if "0" in (p[0], q[0]) else sign(int(p), int(q))
+              c = c or sign(len(n), len(m)) or sign(x[2], y[2])
+              s, t = ([(ORDER[k], int(d or 0)) for k, d in re.findall(r"_([a-z]+)(\d*)", z[3])] + [(0, 0)] for z in (x, y))
+              return c or sign(s, t) or sign(int(x[4] or 0), int(y[4] or 0))
+
+          def read(key):
+              return s3.get_object(Bucket=E["BUCKET"], Key=f"releases/{T}/{key}")["Body"].read().decode()
+
+          def feed():  # stable versions of this architecture, the feed goes back about ten days
+              request = urllib.request.Request(E["FEED"], headers={"User-Agent": "gentoo-on-aws/update-check"})
+              with urllib.request.urlopen(request, timeout=30) as r:
+                  data = r.read(5_000_000)
+              if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+                  raise ValueError("unexpected content in the feed")
+              entries = ET.fromstring(data).findall(ATOM + "entry")
+              if not entries:
+                  raise ValueError("the feed is empty")
+              return [(e.findtext(ATOM + "title", "").strip(), e.findtext(ATOM + "updated", "")) for e in entries]
+
+          def handler(event, context):
+              owner = table.get_item(Key={"target": "owner#" + T, "item": "region"}).get("Item", {}).get("region") or E["HOME_REGION"]
+              out = {"target": T, "region": ME, "owner": owner}
+              if owner == ME:
+                  build = read("CURRENT").strip()
+                  have = {}
+                  for line in read(f"{build}/packages/Packages").splitlines():
+                      m = line.startswith("CPV: ") and CPV.fullmatch(line[5:].strip())
+                      if m:
+                          have.setdefault(m[1], []).append(m[2])
+                  # the build server uses the daily snapshot, it contains the changes of the day before
+                  limit, new, later = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime()), [], []
+                  entries = feed()
+                  for title, updated in entries:
+                      m = CPV.fullmatch(title)
+                      if not m or m[1] not in have or m[2] in have[m[1]]:
+                          continue
+                      if all(compare(m[2], v) < 0 for v in have[m[1]]):
+                          continue  # an older series, for example another longterm kernel
+                      (new if updated < limit else later).append(title)
+                  key = {"target": "updates#" + T, "item": "feed"}
+                  seen = table.get_item(Key=key).get("Item", {}).get("seen", [])
+                  fresh = [p for p in new if p not in seen]
+                  out.update(release=build, feed=len(entries), new=fresh, known=[p for p in new if p in seen], tomorrow=later, job=False)
+                  if fresh and not event.get("dryRun"):
+                      sqs.send_message(QueueUrl=E["QUEUE_URL"], MessageBody=json.dumps({"target": T, "architecture": E["ARCH"], "set": "@world"}))
+                      # every version starts only one build, also if the configuration of the target masks it
+                      table.put_item(Item={**key, "seen": new, "release": build, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+                      out["job"] = True
+              print(json.dumps(out))
+              return out
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-updates
+
+  CheckScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-check
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'lambda:InvokeFunction'
+                Resource: !GetAtt CheckFunction.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-updates
+
+  CheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub 'gentoo-updates-${Target}'
+      Description: !Sub 'Daily check for new stable versions of the packages in ${Target}'
+      ScheduleExpression: !Ref CheckExpression
+      ScheduleExpressionTimezone: UTC
+      State: !Ref CheckState
+      FlexibleTimeWindow:
+        Mode: FLEXIBLE
+        MaximumWindowInMinutes: 30      # not all setups ask the Gentoo server in the same minute
+      Target:
+        Arn: !GetAtt CheckFunction.Arn
+        RoleArn: !GetAtt CheckScheduleRole.Arn
+        Input: '{}'
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-updates
+
+  CheckFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The check for new stable versions failed, for example because the feed was not available
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CheckFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-update-check-failed
+
+Outputs:
+  CheckFunction:
+    Description: 'The check for new stable versions, also for manual runs'
+    Value: !Ref CheckFunction

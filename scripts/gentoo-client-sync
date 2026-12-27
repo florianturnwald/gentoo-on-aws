@@ -2,7 +2,9 @@
 # Binds a Gentoo client to the packages and the repository snapshot of your own build servers.
 # Needs /etc/gentoo-client.conf with TARGET and KEY_FPR, and the public key in /etc/gentoo-client-key.asc.
 # A server outside AWS also sets BASE (CloudFront address/releases/TARGET), CLIENT_CERT and CLIENT_KEY.
-# Usage: gentoo-client-sync, then for example: emerge -avuDN @world
+# Usage: gentoo-client-sync [--min-age HOURS] [RELEASE], then for example: emerge -avuDN @world
+# Without arguments, the current release is used. --min-age: the newest release that is at least HOURS old.
+# RELEASE: a certain one, for example the release before the current one.
 set -euo pipefail
 
 R=${ROOT_PREFIX:-}                      # only for tests
@@ -12,6 +14,15 @@ GPGHOME="$R/etc/portage/gnupg"
 REPOS="$R/var/db/repos"
 STATE="$R/var/lib/gentoo-client"
 die() { echo "gentoo-client-sync: $*" >&2; exit 1; }
+ID='^[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+$'
+age=0 build=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --min-age) age=${2:-}; [[ $age =~ ^[0-9]{1,4}$ ]] || die "--min-age needs a number of hours"; shift ;;
+    *) [[ $1 =~ $ID ]] || die "unknown option or invalid release: $1"; build=$1 ;;
+  esac
+  shift
+done
 CURL=(curl -sS --retry 3 --proto '=https,http')
 if [ -n "${CLIENT_CERT:-}" ]; then      # outside AWS: CloudFront accepts the connection only with this certificate
   : "${CLIENT_KEY:?}" "${BASE:?}"
@@ -49,10 +60,23 @@ if [ "$(cat "$STATE/key" 2>/dev/null)" != "$KEY_FPR" ]; then
   echo "$KEY_FPR" > "$STATE/key"
 fi
 
-# 2. Current release and the repository snapshot that belongs to it
-get CURRENT "$tmp/current"
-build=$(head -n1 "$tmp/current")
-[[ $build =~ ^[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+$ ]] || die "invalid build ID in CURRENT"
+# 2. Release and the repository snapshot that belongs to it
+if [ -z "$build" ] && [ "$age" -gt 0 ]; then
+  code=$(status HISTORY "$tmp/history") || die "download failed: HISTORY"
+  case $code in 200) ;; 403|404) die "there is no list of releases yet, use gentoo-client-sync without --min-age" ;; *) die "download failed: HISTORY (HTTP $code)" ;; esac
+  grep -E "$ID" "$tmp/history" > "$tmp/list" || die "no release in HISTORY"
+  limit=$(date -u -d "$age hours ago" +%Y%m%dT%H%M%SZ); active=$(cat "$STATE/build" 2>/dev/null || true)
+  build=$(awk -v l="$limit" 'substr($0,1,16)<=l{print; exit}' "$tmp/list")
+  # a newer release that is already active stays. If it was withdrawn, it is not in the list any more
+  if [ -n "$active" ] && grep -qxF "$active" "$tmp/list" && [[ -z $build || $active > $build ]]; then build=$active; fi
+  if [ -z "$build" ]; then      # none is old enough: keep a release from before the list, otherwise take the oldest one
+    build=$(tail -n1 "$tmp/list"); if [ -n "$active" ] && [[ $active < $build ]]; then build=$active; fi
+  fi
+elif [ -z "$build" ]; then
+  get CURRENT "$tmp/current"
+  build=$(head -n1 "$tmp/current")
+fi
+[[ $build =~ $ID ]] || die "invalid release ID: $build"
 unpack() { # NAME REPOSITORY, checks the signature and replaces the repository
   gpg --homedir "$GPGHOME" --batch --status-fd 3 --verify "$tmp/$1.asc" "$tmp/$1" 3>"$tmp/status" 2>/dev/null \
     || die "bad signature on $1"
@@ -72,6 +96,7 @@ if [ "$(cat "$STATE/build" 2>/dev/null)" != "$build" ]; then
     403|404) ;;
     *) die "download failed: overlay.tar.xz (HTTP $code)" ;;
   esac
+  rm -f "$STATE/updated"      # gentoo-client-update has not installed this release yet
   for r in gentoo own; do
     if [ -e "$REPOS/$r" ]; then mv "$REPOS/$r" "$tmp/old.$r"; fi
     if [ -d "$tmp/new.$r" ]; then mv "$tmp/new.$r" "$REPOS/$r"; fi

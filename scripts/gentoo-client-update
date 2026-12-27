@@ -1,0 +1,145 @@
+#!/bin/bash
+# Updates a Gentoo client to a release of your own build servers, without questions and without compiling.
+# Usage: gentoo-client-update            install the release now | gentoo-client-update reboot: and restart if necessary
+#        gentoo-client-update enable     systemd timer, once a day | gentoo-client-update disable
+# Optional settings in /etc/gentoo-client.conf:
+#   UPDATE_AFTER_HOURS=24   install a release only when it is at least this old. 0 (default) for a test client, 24 for all others
+#   AUTO_REBOOT=yes         restart the system if an update needs it. Default: only a message in the journal
+#   DEPCLEAN=yes            remove packages that @world does not need. Default: only a message in the journal
+set -euo pipefail
+
+R=${ROOT_PREFIX:-}                      # only for tests
+UPDATE_AFTER_HOURS=0 AUTO_REBOOT=no DEPCLEAN=no
+. "$R/etc/gentoo-client.conf"
+STATE="$R/var/lib/gentoo-client"; LOG="$R/var/log/gentoo-client-update.log"; UNITS="$R/etc/systemd/system"
+say() { echo "gentoo-client-update: $*"; }
+[[ $UPDATE_AFTER_HOURS =~ ^[0-9]{1,4}$ ]] || { say "UPDATE_AFTER_HOURS is not a number" >&2; exit 1; }
+
+case ${1:-} in
+  '') ;;
+  reboot) AUTO_REBOOT=yes ;;
+  enable)
+    cat > "$UNITS/gentoo-client-update.service" <<'U'
+[Unit]
+Description=Update from your own Gentoo build servers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gentoo-client-update
+Environment=HOME=/root
+Nice=10
+U
+    cat > "$UNITS/gentoo-client-update.timer" <<'U'
+[Unit]
+Description=Daily update from your own Gentoo build servers
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+U
+    systemctl daemon-reload; systemctl enable --now gentoo-client-update.timer; exit ;;
+  disable) systemctl disable --now gentoo-client-update.timer; exit ;;
+  *) sed -n 3,4p "$0"; exit 1 ;;
+esac
+
+mkdir -p "$STATE"; exec 9>> "$STATE/lock"
+flock -n 9 || { say "another update is running"; exit 0; }
+touch "$STATE/lock"
+failed_units() { systemctl list-units --state=failed --plain --no-legend 2>/dev/null | awk '{print $1}' | sort; }
+
+if [ "$UPDATE_AFTER_HOURS" -gt 0 ]; then gentoo-client-sync --min-age "$UPDATE_AFTER_HOURS"; else gentoo-client-sync; fi
+release=$(cat "$STATE/build")
+if [ "$(cat "$STATE/updated" 2>/dev/null || true)" = "$release" ]; then
+  say "release $release is already installed"
+else
+  before=$(failed_units)
+  e=(emerge --ask=n --update --deep --newuse --quiet --color=n)
+  # first without changes: a release that cannot provide everything must not leave half an update behind
+  if ! "${e[@]}" --pretend @world > "$LOG" 2>&1 9>&-; then
+    tail -n 40 "$LOG"; say "release $release cannot be installed, no package was changed" >&2; exit 1
+  fi
+  n=$(grep -c '^\[binary' "$LOG" || true)
+  if ! "${e[@]}" @world >> "$LOG" 2>&1 9>&-; then
+    tail -n 40 "$LOG"; say "the update to release $release failed, see $LOG" >&2; exit 1
+  fi
+  echo "$release" > "$STATE/updated"
+  # the downloaded packages stay in the bucket and would only fill the volume here
+  cache=$(portageq pkgdir 2>/dev/null || true)
+  [ ! -d "$cache" ] || find "$cache" -type f -name '*.gpkg.tar' -newer "$STATE/lock" -delete
+  say "release $release is installed ($n packages updated)"
+  new=$(comm -13 <(echo "$before") <(failed_units) | paste -sd' ')
+  if [ -n "${new// }" ]; then say "failed after the update: $new" >&2; exit 1; fi
+fi
+
+# The update leaves out what @world does not need at run time, for example the build tools of the base AMI.
+# These packages would keep their old versions. The kernels have their own rules below
+unused=(emerge --depclean --ask=n --quiet --color=n --with-bdeps=n --exclude "sys-kernel/gentoo-kernel sys-kernel/gentoo-kernel-bin")
+if ! list=$("${unused[@]}" --pretend 2>/dev/null 9>&-); then say "emerge --depclean cannot tell which packages are not needed"
+else
+  n=$(sed -n 's/^Number to remove: *\([0-9][0-9]*\)$/\1/p' <<<"$list")      # no line if there is nothing to remove
+  if [ "${n:-0}" -eq 0 ]; then :
+  elif [ "$DEPCLEAN" != yes ]; then say "$n packages are not needed by @world and get no updates, see: emerge --pretend --depclean"
+  elif "${unused[@]}" >> "$LOG" 2>&1 9>&-; then say "removed $n packages that @world does not need"
+  else say "emerge --depclean failed, see $LOG"; fi
+fi
+
+files=$(find "$R/etc" -name '._cfg[0-9][0-9][0-9][0-9]_*' 2>/dev/null | wc -l)
+[ "$files" -eq 0 ] || say "$files new configuration files are waiting for dispatch-conf"
+
+# what still runs from before the update
+boot=$(awk '/^btime/{print $2}' "$R/proc/stat"); old=()
+for p in sys-kernel/gentoo-kernel sys-kernel/gentoo-kernel-bin sys-libs/glibc sys-apps/systemd; do
+  for d in "$R/var/db/pkg/$p"-[0-9]*; do
+    if [ -e "$d/CONTENTS" ] && [ "$(stat -c %Y "$d/CONTENTS")" -gt "$boot" ]; then old+=("${d##*/}"); fi
+  done
+done
+mapfile -t services < <(for m in "$R"/proc/[0-9]*/maps; do
+  if grep -qE ' (/usr)?/(lib|lib64|bin|sbin)/[^ ]* \(deleted\)$' "$m" 2>/dev/null; then sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' "${m%maps}cgroup" 2>/dev/null; fi
+done | grep -v '^gentoo-client-update\.service$' | sort -u)
+
+# Every kernel version has its own slot. Keep the one of the release and the one that is running
+running=$(uname -r); back=()
+kver() { local k; k=$(sed -nE 's#^dir (/usr)?/lib/modules/([^/]+)$#\2#p' "$R/var/db/pkg/sys-kernel/$1-$2/CONTENTS" | head -n1); echo "${k:-$2}"; }      # PACKAGE VERSION
+drop_kernel() { # PACKAGE VERSION
+  local k; k=$(kver "$1" "$2")
+  if ! emerge --ask=n --quiet --color=n --unmerge "=sys-kernel/$1-$2" >> "$LOG" 2>&1 9>&-; then say "cannot remove $1-$2, see $LOG"; return; fi
+  # Portage leaves the files that the installation has generated: initramfs, module lists and boot entry
+  if [[ $k =~ ^[0-9][A-Za-z0-9._+-]*$ ]]; then
+    kernel-install remove "$k" >> "$LOG" 2>&1 || true
+    rm -rf "$R/lib/modules/$k" "$R/boot/"{kernel,vmlinuz,System.map,config,initramfs}-"$k" "$R/boot/initramfs-$k.img"
+    [ ! -e "$R/boot/grub/grub.cfg" ] || grub-mkconfig -o "$R/boot/grub/grub.cfg" >> "$LOG" 2>&1 || say "grub-mkconfig failed, see $LOG"
+  fi
+  say "removed $1-$2"
+}
+for p in gentoo-kernel gentoo-kernel-bin; do
+  mapfile -t versions < <(for d in "$R/var/db/pkg/sys-kernel/$p"-[0-9]*; do [ ! -e "$d/CONTENTS" ] || echo "${d##*/"$p"-}"; done | sort -V)
+  [ ${#versions[@]} -gt 1 ] || continue
+  keep=$(portageq best_visible / ebuild "sys-kernel/$p" 2>/dev/null || true); keep=${keep#"sys-kernel/$p-"}
+  if [ -z "$keep" ] || [ ! -e "$R/var/db/pkg/sys-kernel/$p-$keep/CONTENTS" ]; then keep=${versions[-1]}; fi
+  if ! grep -rqsF -- "$(kver "$p" "$keep")" "$R/boot/grub/grub.cfg" "$R/boot/loader/entries" "$R/efi/loader/entries"; then
+    say "no boot entry for $p-$keep, the other kernels stay"; continue
+  fi
+  for v in "${versions[@]}"; do
+    if [ "$v" = "$keep" ]; then continue; fi
+    if [ "$(kver "$p" "$v")" != "$running" ] && [ "${v%%[-_]*}" != "${running%%-*}" ]; then drop_kernel "$p" "$v"
+    # the release has an older kernel again, but the boot loader would start the newest one
+    elif [ "$(printf '%s\n' "$v" "$keep" | sort -V | tail -n1)" = "$v" ]; then back+=("$p $v"); say "$p-$v is running, the release has $p-$keep"; fi
+  done
+done
+
+[ ${#services[@]} -eq 0 ] || say "these services still use replaced files: ${services[*]}"
+[ ${#old[@]} -eq 0 ] || say "replaced since the last start of the system: ${old[*]}"
+if [ $((${#old[@]} + ${#services[@]} + ${#back[@]})) -gt 0 ]; then
+  if [ "$AUTO_REBOOT" = yes ]; then
+    for k in ${back[@]+"${back[@]}"}; do drop_kernel "${k% *}" "${k#* }"; done
+    say "restart"; systemctl reboot
+  else
+    say "a restart is needed: \"gentoo-client-update reboot\" does it now, AUTO_REBOOT=yes every time"
+  fi
+fi

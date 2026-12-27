@@ -51,6 +51,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/04-build-servers.yaml` | Launch template and Auto Scaling group of the build servers, once per build target |
 | `cloudformation/05-client.yaml` | Test client in a client Region |
 | `cloudformation/06-external-access.yaml` | Optional: CloudFront with client certificates for servers outside AWS |
+| `cloudformation/07-update-check.yaml` | Optional: daily check for new stable versions, once per build target |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
@@ -59,8 +60,9 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent and the settings of the minimal images |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
+| `scripts/gentoo-client-update` | Optional: installs new releases on a client once a day |
 | `scripts/gentoo-request` | Requests a package from a server outside AWS |
-| `scripts/prepare-ami` | Installs the AWS CLI and both scripts on the instance that becomes the AMI |
+| `scripts/prepare-ami` | Installs the AWS CLI and the scripts on the instance that becomes the AMI |
 | `scripts/minimal-image` | Installs a minimal image on an empty volume |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
@@ -188,6 +190,52 @@ The packages in `config/TARGET/allowed` can be requested from a client:
 aws dynamodb put-item --region eu-west-1 --table-name gentoo-builds --item \
   '{"target":{"S":"request#arm64-base"},"item":{"S":"'$(date -u +%Y%m%dT%H%M%SZ)'-htop"},"package":{"S":"sys-process/htop"}}'
 ```
+
+<a id="updates"></a>
+
+## Automatic updates
+
+Gentoo is a rolling release: a server that installs the updates regularly stays current, security fixes included, and never has to move to a next major version. This part does it without manual steps. It is optional. Without it, the build servers build once a week if you set `SCHEDULE_STATE=ENABLED`, and you start the update on every client yourself.
+
+**Build servers.** Deploy the check in both build Regions, after the first release:
+
+```bash
+bash deploy.sh updates us-west-2 arm64-base      # shows at once what the check finds, without a build
+bash deploy.sh updates eu-north-1 arm64-base
+```
+
+Once a day, a Lambda function in the build VPC reads the [feed of the stable versions](https://packages.gentoo.org/arches/arm64/stable) for your architecture and compares it with the packages of the current release. It sends a build job only if one of them has a new version, kernels included. It ignores versions that are older than those in the release, for example 6.12.122 if your release has 6.18.68. The feed is only a hint: the build server decides with Portage and your configuration what it builds. Keep the weekly build enabled as well. It also finds what the feed does not list, such as your own ebuilds.
+
+A build without a new package creates no release. If `KEEP_RELEASES` is set in `target.conf`, the build server removes the oldest releases as soon as the list is full. The buckets keep deleted files for 30 more days.
+
+**Clients.** The timer runs once a day between 06:00 and 08:00 UTC:
+
+```bash
+sudo gentoo-client-update enable       # or AUTO_UPDATE=yes for "deploy.sh client"
+sudo gentoo-client-update              # one update now
+sudo gentoo-client-update reboot       # the same, with a restart if it is necessary
+journalctl -u gentoo-client-update     # results
+```
+
+The script needs nothing from EC2, so a server outside AWS can use it in the same way. Copy it to `/usr/local/sbin` there. Settings in `/etc/gentoo-client.conf`:
+
+| Setting | Meaning |
+| --- | --- |
+| `UPDATE_AFTER_HOURS=24` | Installs a release only when it is at least one day old. Use 0 (default) on one test client and 24 on the others, so you see a problem first on the test client |
+| `AUTO_REBOOT=yes` | Restarts the system if the kernel, glibc or systemd was replaced or if a service still uses replaced files. By default, the script only reports this |
+| `DEPCLEAN=yes` | Removes packages that `@world` does not need with `emerge --depclean`, except the kernels. Portage leaves such packages out of updates, for example the build tools of the base AMI. By default, the script only reports how many there are. Look at `emerge --pretend --depclean` first and add what you want to keep with `emerge --noreplace` |
+
+The script first runs `emerge --pretend` and stops before the first change if Portage cannot resolve the update with the packages of the release. It does not merge configuration files, so `dispatch-conf` is still your task. Of the kernel packages, it keeps the version of the release and the one that is running. It removes the others with their initramfs, modules and boot entries.
+
+**Security fixes** reach the clients as new versions, like every other update. `glsa-check --test all` compares a client with the Gentoo security advisories. They are part of every release, so it works without access to the Gentoo servers. A client that waits because of `UPDATE_AFTER_HOURS` gets an urgent fix at once with `sudo gentoo-client-sync && sudo emerge -uDN @world`.
+
+**Back to the release before:**
+
+```bash
+bash deploy.sh withdraw us-west-2 arm64-base
+```
+
+Clients that wait do not install the withdrawn release. It stays in the bucket until you delete it. Clients that already have it go back with their next update, as far as Portage allows it: glibc, for example, refuses an older version. If the kernel is affected, the client needs a restart, with `AUTO_REBOOT=yes` or `gentoo-client-update reboot`. Mask the faulty version in `config/TARGET/portage/package.mask` before the next build, otherwise the next release contains it again.
 
 <a id="your-own-packages-amazon-cloudwatch-agent"></a>
 
@@ -370,6 +418,8 @@ The interface endpoints are billed per hour, also without a running build server
 
 The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests. The revocation check runs in a CloudFront function that reads a KeyValueStore at every new connection, both are billed per use after their free tier.
 
+Automatic updates add one short Lambda run per day. More important are the additional builds and releases: every release is stored in all your Regions. `KEEP_RELEASES` limits their number.
+
 ## Clean up
 
 Delete the stacks in this order. Wait until one is gone before you delete the next one, because they use values of each other:
@@ -377,6 +427,7 @@ Delete the stacks in this order. Wait until one is gone before you delete the ne
 ```bash
 aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-external                   # if you use it
 aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-client                     # in every client Region
+aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-updates-arm64-base         # in every build Region, if you use it
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-servers-arm64-base         # in every build Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-jobs-arm64-base            # in every build Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-infrastructure             # in all Regions
@@ -398,6 +449,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Fresh installation of this repository in other Regions (eu-west-3, eu-west-2) without a standby Region, from the deployment to the start of the first build.
 - Access for a server outside AWS through CloudFront (eu-west-1 with us-east-1 as the second Region), with a test server in eu-central-1.
 - Minimal and hardened images in us-west-2 with Linux 6.18.68: start and a reboot through EC2 on T9g, T4g, T8i, T3 and T3a, volumes and network interfaces attached and detached at run time on T9g, T8i and T3a, Session Manager and the CloudWatch agent on T9g and T8i, and updates with a new kernel. Larger instance sizes and other families were not tested.
+- Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart and the way back with `withdraw`. The removal of old releases, the check in a second build Region, and the checks for `amd64` and the minimal targets were only simulated.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

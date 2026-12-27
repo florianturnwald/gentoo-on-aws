@@ -17,9 +17,8 @@ fi
 aws --version
 
 echo "== scripts"
-install -m 755 "$here/gentoo-build-worker" "$here/gentoo-client-sync" "$R/usr/local/sbin/"
-bash -n "$R/usr/local/sbin/gentoo-build-worker"
-bash -n "$R/usr/local/sbin/gentoo-client-sync"
+install -m 755 "$here/gentoo-build-worker" "$here/gentoo-client-sync" "$here/gentoo-client-update" "$R/usr/local/sbin/"
+for s in gentoo-build-worker gentoo-client-sync gentoo-client-update; do bash -n "$R/usr/local/sbin/$s"; done
 
 echo "== required tools"
 for t in aws python3 gpg curl xz pkill mountpoint emaint gpkg-sign cloud-init growpart; do

@@ -78,7 +78,8 @@ E=(emerge --root=$R --getbinpkgonly --usepkgonly --with-bdeps=n --quiet --color=
 "${E[@]}" app-admin/amazon-cloudwatch-agent app-admin/amazon-ssm-agent app-admin/sudo app-crypt/gnupg net-misc/curl \
   sys-apps/ec2-minimal sys-apps/iproute2 sys-apps/portage sys-apps/systemd sys-kernel/gentoo-kernel sys-kernel/installkernel sys-libs/gcc-runtime
 "${E[@]}" --oneshot app-eselect/eselect-pinentry      # the first update would add it
-install -m 755 /usr/local/sbin/gentoo-client-sync $R/usr/local/sbin/ 2>/dev/null || { mkdir -p $R/usr/local/sbin; install -m 755 /usr/local/sbin/gentoo-client-sync $R/usr/local/sbin/; }
+mkdir -p $R/usr/local/sbin; install -m 755 /usr/local/sbin/gentoo-client-sync $R/usr/local/sbin/
+if [ -e /usr/local/sbin/gentoo-client-update ]; then install -m 755 /usr/local/sbin/gentoo-client-update $R/usr/local/sbin/; fi
 
 log "settings"
 cat > $R/etc/fstab <<F

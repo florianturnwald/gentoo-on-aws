@@ -280,6 +280,13 @@ Resources:
                   - Fn::Sub:
                       - '${BucketArn}/logs/${Target}/*'
                       - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+              - Sid: RemoveOldReleases      # the bucket is versioned and keeps deleted objects for 30 days
+                Effect: Allow
+                Action: 's3:DeleteObject'
+                Resource:
+                  - Fn::Sub:
+                      - '${BucketArn}/releases/${Target}/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
               - Sid: ReadTargetConfiguration
                 Effect: Allow
                 Action: 's3:GetObject'

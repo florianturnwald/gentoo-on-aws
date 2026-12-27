@@ -42,7 +42,7 @@ case ${1:-} in
     die "The instance does not reach SSM" ;;
   prepare)
     id=$(instance)
-    archive=$(tar -C scripts -cz prepare-ami gentoo-build-worker gentoo-client-sync | base64 -w0)
+    archive=$(tar -C scripts -cz prepare-ami gentoo-build-worker gentoo-client-sync gentoo-client-update | base64 -w0)
     aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --comment gentoo-ami-prepare \
       --parameters "$(jq -nc --arg a "$archive" '{executionTimeout:["7200"],commands:[
         "set -e","mkdir -p /root/gentoo-ami","echo \($a) | base64 -d | tar -xz -C /root/gentoo-ami","bash /root/gentoo-ami/prepare-ami"]}')" \

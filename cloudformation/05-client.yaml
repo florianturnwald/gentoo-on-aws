@@ -101,6 +101,22 @@ Parameters:
     Description: 'Public signing key, binary export encoded with base64'
     Type: String
     AllowedPattern: '[A-Za-z0-9+/=]+'
+  AutoUpdate:
+    Description: 'yes: install new releases once a day, needs an AMI with gentoo-client-update. Read at the first start only.'
+    Type: String
+    Default: 'no'
+    AllowedValues: ['no', 'yes']
+  UpdateAfterHours:
+    Description: 'Install a release only when it is at least this old, 0 for a test client and for example 24 for the others'
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 720
+  AutoReboot:
+    Description: 'yes: restart the client if an update needs it'
+    Type: String
+    Default: 'no'
+    AllowedValues: ['no', 'yes']
   ExtraTagKey:
     Description: 'Optional additional tag, CloudFormation does not pass stack tags on to the volume'
     Type: String
@@ -113,6 +129,7 @@ Parameters:
 Conditions:
   SsmOverIpv6: !Equals [!Ref SsmAccess, ipv6]
   HasExtraTag: !Not [!Equals [!Ref ExtraTagKey, '']]
+  UpdatesItself: !Equals [!Ref AutoUpdate, 'yes']
 
 Resources:
   ClientLaunchTemplate:
@@ -208,8 +225,15 @@ Resources:
               json.dump(c, open(d + "amazon-ssm-agent.json", "w"), indent=4)
               PY
               systemctl restart amazon-ssm-agent
-              fi
+              fi${Updates}
             - DualStack: !If [SsmOverIpv6, 'yes', 'no']
+              Updates: !If
+                - UpdatesItself
+                - !Sub |
+
+                  printf 'UPDATE_AFTER_HOURS=%s\nAUTO_REBOOT=%s\n' '${UpdateAfterHours}' '${AutoReboot}' >> /etc/gentoo-client.conf
+                  gentoo-client-update enable
+                - ''
       Tags:
         - Key: CREATED_BY
           Value: !Ref TagCreatedBy

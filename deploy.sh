@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET | external REGION [FAILOVER_REGION] | revoke REGION SERIAL
+# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET | updates REGION TARGET | withdraw REGION TARGET [RELEASE] | external REGION [FAILOVER_REGION] | revoke REGION SERIAL
 # Settings: settings.env, see settings.env.example
 set -euo pipefail
 cd "$(dirname "$0")/cloudformation"
@@ -116,7 +116,8 @@ case "${1:-}" in
     extra=(); [ -z "$EXTRA_TAG" ] || extra=("ExtraTagKey=${EXTRA_TAG%%=*}" "ExtraTagValue=${EXTRA_TAG#*=}")
     optional=()      # this template has no admin access
     deploy "$2" gentoo-client 05-client.yaml Target="$3" ImageId="$4" RootDeviceName="$device" InstanceType="${CLIENT_TYPE:-$type}" Zone="${CLIENT_ZONE:-A}" \
-      KeyFingerprint="$fpr" PublicKey="$(gpg --batch --dearmor < "$key" | base64 -w0)" ${extra[@]+"${extra[@]}"}
+      KeyFingerprint="$fpr" PublicKey="$(gpg --batch --dearmor < "$key" | base64 -w0)" ${extra[@]+"${extra[@]}"} \
+      ${AUTO_UPDATE:+"AutoUpdate=$AUTO_UPDATE"} ${UPDATE_AFTER_HOURS:+"UpdateAfterHours=$UPDATE_AFTER_HOURS"} ${AUTO_REBOOT:+"AutoReboot=$AUTO_REBOOT"}
     ;;
   build)     # sends a build job, needs ADMIN_ARN in the jobs stack
     [ $# -eq 3 ] || { echo "Usage: $0 build REGION TARGET" >&2; exit 1; }
@@ -149,6 +150,31 @@ case "${1:-}" in
   takeover)  # planned switch, also the way back after an outage
     [ $# -eq 3 ] || { echo "Usage: $0 takeover REGION TARGET" >&2; exit 1; }
     health "$2" "$3" takeover
+    ;;
+  updates)   # optional: daily check for new stable versions, once per target and build Region, needs a first release
+    [ $# -eq 3 ] || { echo "Usage: $0 updates REGION TARGET" >&2; exit 1; }
+    read -r arch active < <(aws cloudformation describe-stacks --region "$2" --stack-name "gentoo-jobs-$3" --output json \
+      | jq -r '.Stacks[0].Parameters | map({(.ParameterKey): .ParameterValue}) | add | "\(.Architecture) \(.ActiveRegion)"')
+    optional=()      # this template has no admin access
+    deploy "$2" "gentoo-updates-$3" 07-update-check.yaml Target="$3" Architecture="$arch" ActiveRegion="$active" \
+      ${ALARM_EMAIL:+"AlarmEmail=$ALARM_EMAIL"} ${CHECK_STATE:+"CheckState=$CHECK_STATE"} ${CHECK_EXPRESSION:+"CheckExpression=$CHECK_EXPRESSION"}
+    # shows what the check would do, without a build job
+    out=$(mktemp); aws lambda invoke --region "$2" --function-name "gentoo-updates-$3" --cli-binary-format raw-in-base64-out --payload '{"dryRun":true}' "$out" >/dev/null
+    cat "$out"; echo; rm -f "$out"
+    ;;
+  withdraw)  # makes the release before the current one (or RELEASE) active again, needs ADMIN_ARN in the infrastructure stack
+    { [ $# -eq 3 ] || [ $# -eq 4 ]; } || { echo "Usage: $0 withdraw REGION TARGET [RELEASE]" >&2; exit 1; }
+    account=$(aws sts get-caller-identity --query Account --output text)
+    base="s3://gentoo-packages-$account-$2/releases/$3"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    aws s3 cp --region "$2" --quiet "$base/CURRENT" "$tmp/CURRENT"; aws s3 cp --region "$2" --quiet "$base/HISTORY" "$tmp/HISTORY"
+    current=$(cat "$tmp/CURRENT"); new=${4:-$(grep -vxF "$current" "$tmp/HISTORY" | awk -v c="$current" '$0<c{print; exit}')}
+    grep -qxF -- "$new" "$tmp/HISTORY" || { echo "There is no earlier release in HISTORY${4:+ with the name $4}" >&2; exit 1; }
+    aws s3 ls --region "$2" "$base/$new/build.json" >/dev/null || { echo "$new does not exist any more" >&2; exit 1; }
+    # everything that is newer disappears from the list, so waiting clients do not install it either
+    awk -v n="$new" '$0<=n' "$tmp/HISTORY" > "$tmp/list"; echo "$new" > "$tmp/new"
+    aws s3 cp --region "$2" --quiet --cache-control max-age=60 "$tmp/list" "$base/HISTORY"
+    aws s3 cp --region "$2" --quiet "$tmp/new" "$base/CURRENT"
+    echo "$new is active, $current is withdrawn. Mask the faulty version in config/$3/portage/package.mask before the next build, otherwise the next release contains it again."
     ;;
   external)  # optional: CloudFront with client certificates for servers outside AWS, needs ADMIN_ARN in the infrastructure stack
     { [ $# -eq 2 ] || [ $# -eq 3 ]; } || { echo "Usage: $0 external REGION [FAILOVER_REGION]" >&2; exit 1; }
