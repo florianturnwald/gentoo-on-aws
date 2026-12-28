@@ -14,13 +14,16 @@ ebuilds=("$PKG/$NAME"-*.ebuild)
 P=$(basename "${ebuilds[0]}" .ebuild); VERSION=${P#"$NAME-"}
 FILES=("$P.tar.gz" "$P-vendor.tar.xz")
 # the archive of the SSM Agent contains its Go modules, so it is only downloaded and compared with the Manifest
-read -r _ SSM _ _ SSM_B2 _ < "$PWD/overlay/app-admin/amazon-ssm-agent/Manifest"
+SSM_PKG=$PWD/overlay/app-admin/amazon-ssm-agent
+ebuilds=("$SSM_PKG"/amazon-ssm-agent-*.ebuild)
+[ ${#ebuilds[@]} -eq 1 ] && [ -f "${ebuilds[0]}" ] || die "Expected exactly one ebuild in $SSM_PKG"
+SSM=$(basename "${ebuilds[0]}" .ebuild); SSM=${SSM%-r[0-9]*}.tar.gz
 
-ssm_ok() { [ -s "$WORK/$SSM" ] && [ "$(b2sum < "$WORK/$SSM" | cut -d' ' -f1)" = "$SSM_B2" ]; }
+ssm_ok() { [ -s "$WORK/$SSM" ] && [ "$(manifest "$SSM")" = "$(cat "$SSM_PKG/Manifest")" ]; }
 
-manifest() { # prints the Manifest entries of the archives
+manifest() { # FILE..., prints the Manifest entries
   local f
-  for f in "${FILES[@]}"; do
+  for f; do
     echo "DIST $f $(stat -c %s "$WORK/$f") BLAKE2B $(b2sum < "$WORK/$f" | cut -d' ' -f1) SHA512 $(sha512sum < "$WORK/$f" | cut -d' ' -f1)"
   done | LC_ALL=C sort
 }
@@ -49,10 +52,12 @@ case ${1:-} in
       -cf - "$P/vendor" | xz -6 -T1 > "$WORK/part"
     mv "$WORK/part" "$WORK/${FILES[1]}"
     rm -rf "${WORK:?}/src" "${WORK:?}/go" "${WORK:?}/go-build"
-    manifest > "$PKG/Manifest"
+    manifest "${FILES[@]}" > "$PKG/Manifest"
     echo "== $SSM"
     if ! ssm_ok; then
       v=${SSM#amazon-ssm-agent-}; curl -fsSL -o "$WORK/$SSM" "https://github.com/aws/amazon-ssm-agent/archive/refs/tags/${v%.tar.gz}.tar.gz"
+      # after you have renamed the ebuild for a new version, the Manifest gets its checksums now
+      grep -q "^DIST $SSM " "$SSM_PKG/Manifest" || manifest "$SSM" > "$SSM_PKG/Manifest"
       ssm_ok || die "$SSM does not match the Manifest"
     fi
     ls -lh "$WORK"; echo "Next: bash $0 upload" ;;
@@ -61,7 +66,7 @@ case ${1:-} in
     require PRIMARY SECOND
     export AWS_PAGER=""
     for f in "${FILES[@]}" "$SSM"; do [ -s "$WORK/$f" ] || die "$WORK/$f does not exist, run: bash $0 create"; done
-    [ "$(manifest)" = "$(cat "$PKG/Manifest" 2>/dev/null)" ] || die "The archives do not match $PKG/Manifest, run: bash $0 create"
+    [ "$(manifest "${FILES[@]}")" = "$(cat "$PKG/Manifest" 2>/dev/null)" ] || die "The archives do not match $PKG/Manifest, run: bash $0 create"
     ssm_ok || die "$SSM does not match the Manifest"
     account=$(aws sts get-caller-identity --query Account --output text)
     for r in "$PRIMARY" "$SECOND"; do

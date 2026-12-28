@@ -830,6 +830,7 @@ Resources:
               ArnNotLike:
                 'aws:PrincipalArn':
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-replication/*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gentoo-agents/*'
                   - !If [HasAdmin, !Ref AdminPrincipalArn, !Ref AWS::NoValue]
               BoolIfExists:
                 'aws:PrincipalIsAWSService': 'false'

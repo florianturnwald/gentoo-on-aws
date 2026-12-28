@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - optional: daily search for new versions of the SSM Agent and the CloudWatch agent, brings their source into the package buckets'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Search
+        Parameters:
+          - SecondBuildRegion
+          - SearchExpression
+          - SearchState
+          - AlarmEmail
+          - LogRetentionDays
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  SecondBuildRegion:
+    Description: 'Second build Region or none. Its package bucket gets the same files. Deploy this stack in the first build Region only.'
+    Type: String
+    Default: none
+    AllowedPattern: 'none|[a-z]{2}(-[a-z]+)+-[0-9]'
+  SearchExpression:
+    Description: 'When the search runs (UTC), before the daily check for new versions'
+    Type: String
+    Default: cron(30 3 * * ? *)
+  SearchState:
+    Description: 'DISABLED keeps the project for manual runs'
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+  AlarmEmail:
+    Description: 'Optional e-mail address, used if the search fails'
+    Type: String
+    Default: ''
+  LogRetentionDays:
+    Description: 'Days until CloudWatch Logs deletes the results'
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+
+Conditions:
+  HasSecondBuildRegion: !Not [!Equals [!Ref SecondBuildRegion, none]]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+Resources:
+  SearchLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/codebuild/gentoo-agent-sources
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-sources
+
+  SearchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /gentoo-agents/      # the policies of the package buckets let this path in, this project runs outside of the VPC
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: agent-sources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadScriptAndFiles
+                Effect: Allow
+                Action: 's3:GetObject'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}/agents/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}/distfiles/amazon-*'
+                  - !If
+                    - HasSecondBuildRegion
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}/agents/*'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - HasSecondBuildRegion
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}/distfiles/amazon-*'
+                    - !Ref AWS::NoValue
+              - Sid: WriteArchivesAndLists      # only these files, no ebuilds and no configuration
+                Effect: Allow
+                Action:
+                  - 's3:PutObject'
+                  - 's3:DeleteObject'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}/agents/*/Manifest'
+                  - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${AWS::Region}/distfiles/amazon-*'
+                  - !If
+                    - HasSecondBuildRegion
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}/agents/*/Manifest'
+                    - !Ref AWS::NoValue
+                  - !If
+                    - HasSecondBuildRegion
+                    - !Sub 'arn:${AWS::Partition}:s3:::gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}/distfiles/amazon-*'
+                    - !Ref AWS::NoValue
+              - Sid: WriteLog
+                Effect: Allow
+                Action:
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/gentoo-agent-sources:*'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-sources
+
+  SearchProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: gentoo-agent-sources
+      Description: 'Brings the source of new agent versions into the package buckets. The build servers compile it.'
+      ServiceRole: !GetAtt SearchRole.Arn
+      TimeoutInMinutes: 45
+      QueuedTimeoutInMinutes: 60
+      ConcurrentBuildLimit: 1
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: BUCKETS
+            Value: !If
+              - HasSecondBuildRegion
+              - !Sub 'gentoo-packages-${AWS::AccountId}-${AWS::Region} gentoo-packages-${AWS::AccountId}-${SecondBuildRegion}'
+              - !Sub 'gentoo-packages-${AWS::AccountId}-${AWS::Region}'
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: !Sub |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - aws s3 cp --only-show-errors "s3://gentoo-packages-${AWS::AccountId}-${AWS::Region}/agents/agent-sources" /tmp/run
+                - bash /tmp/run
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref SearchLogs
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-sources
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-search
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'codebuild:StartBuild'
+                Resource: !GetAtt SearchProject.Arn
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-sources
+
+  SearchSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: gentoo-agent-sources
+      Description: 'Daily search for new versions of the agents'
+      ScheduleExpression: !Ref SearchExpression
+      ScheduleExpressionTimezone: UTC
+      State: !Ref SearchState
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:scheduler:::aws-sdk:codebuild:startBuild'
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: !Sub '{"ProjectName":"${SearchProject}"}'
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-sources
+
+  SearchFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The search for new agent versions failed, for example because the source was not available
+      Namespace: AWS/CodeBuild
+      MetricName: FailedBuilds
+      Dimensions:
+        - Name: ProjectName
+          Value: !Ref SearchProject
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-agent-search-failed
+
+Outputs:
+  SearchProject:
+    Description: 'The search for new versions, also for manual runs'
+    Value: !Ref SearchProject

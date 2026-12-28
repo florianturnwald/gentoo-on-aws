@@ -55,18 +55,20 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/05-client.yaml` | Test client in a client Region |
 | `cloudformation/06-external-access.yaml` | Optional: CloudFront with client certificates for servers outside AWS |
 | `cloudformation/07-update-check.yaml` | Optional: daily check for new stable versions, once per build target |
+| `cloudformation/08-agent-sources.yaml` | Optional: daily search for [new versions of both agents](#agents), once for all targets |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
 | `config/*-minimal/`, `config/*-minimal-hardened/` | Optional: targets for a [minimal and a hardened image](#minimal) |
 | `kernel/` | Kernel configuration of these images, with the reason for each part, and the script that puts it together |
-| `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent and the settings of the minimal images |
+| `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent (compiled or from the packages of AWS) and the settings of the minimal images |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
 | `scripts/gentoo-client-update` | Optional: installs new releases on a client once a day |
 | `scripts/gentoo-request` | Requests a package from a server outside AWS |
 | `scripts/prepare-ami` | Installs the AWS CLI and the scripts on the instance that becomes the AMI |
 | `scripts/minimal-image` | Installs a minimal image on an empty volume |
+| `scripts/agent-sources` | Collects the source of new agent versions, runs in CodeBuild |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
 | `deploy.sh` | Deploys the templates in the right order |
@@ -248,7 +250,46 @@ printf '[Install]\nUpheldBy=multi-user.target\n' | sudo tee /etc/systemd/system/
 sudo systemctl enable amazon-ssm-agent
 ```
 
-The base AMI keeps the version of the agent that it was built with. In the minimal images, the agent is a package from `overlay/`. For a new version, rename the ebuild and update its Manifest.
+In the minimal images, the SSM Agent is a package from `overlay/`. The base AMI has the version that was current when it was built, installed from the package of AWS. To get updates there too, request the package once, as shown in section 5, and install it when it is part of a release:
+
+```bash
+sudo gentoo-client-sync && sudo emerge app-admin/amazon-ssm-agent      # replaces the files, the settings stay
+sudo systemctl restart amazon-ssm-agent                                # Session Manager connects again after a few seconds
+```
+
+<a id="agents"></a>
+
+### New versions of the SSM Agent and the CloudWatch agent
+
+The feed of Gentoo does not list these two packages. This optional part looks for new versions once a day and brings them to the clients in the same way as all other updates:
+
+```bash
+bash deploy.sh infrastructure                    # once, the package buckets have to let the search in
+bash deploy.sh jobs us-west-2 arm64-base arm64   # and updates, for every target and build Region
+bash deploy.sh updates us-west-2 arm64-base
+bash deploy.sh agents                            # deploys the search and runs it for the first time
+```
+
+1. At 03:30 UTC, a CodeBuild project reads the version files that AWS publishes in the S3 buckets of the Region. For a new version, it downloads the source from GitHub, for the CloudWatch agent also the Go modules, and stores the archives with their checksums in the package buckets. It runs outside of the VPC, because github.com has no IPv6 address. It can write archives and checksums only, no ebuilds and no configuration.
+2. The daily check compares the versions with the current release and sends a build job if the target contains the agent.
+3. The build server copies your ebuild in `overlay/` to the new version, compiles and signs it. If it cannot be built, the release gets all other updates and keeps the version before. The check then fails once for this version, so its alarm sends a mail.
+4. `gentoo-client-update` installs the package and restarts the two agents only, not the system.
+
+AWS does not sign the source on GitHub. The checksums protect the archives from the first download on. Use a test client and `UPDATE_AFTER_HOURS=24` for the others.
+
+Without this part, rename the ebuild for a new version, and run `sources.sh create`, `sources.sh upload` and `deploy.sh config TARGET`.
+
+### The packages of AWS
+
+If you prefer the binaries that AWS builds and signs, `overlay/` also contains `app-admin/amazon-ssm-agent-bin` and `app-admin/amazon-cloudwatch-agent-bin`. They install the `.deb` packages from the S3 buckets of AWS. Before unpacking, the build server verifies the signature with the public key of AWS in `files/`. No distfiles of your own are needed. The CloudWatch agent then includes the JMX metrics too.
+
+Replace the names in `config/TARGET/allowed` or, for a minimal target, in `config/TARGET/world` and `scripts/minimal-image`. A target without the compiled CloudWatch agent does not need `sources.sh create` before `deploy.sh config`. A client that already has the other package changes with:
+
+```bash
+sudo emerge --deselect app-admin/amazon-ssm-agent && sudo emerge app-admin/amazon-ssm-agent-bin
+```
+
+The daily search does not update these two. For a new version, rename the ebuild and create the Manifest with `ebuild FILE.ebuild manifest` on a Gentoo system that reaches the internet. The path of the CloudWatch agent contains a build number, `MY_PV` in the ebuild. The current one is in [`CWAGENT_VERSION`](https://amazoncloudwatch-agent-us-east-1.s3.us-east-1.amazonaws.com/info/latest/CWAGENT_VERSION). The signing key of the SSM Agent [is valid until 25 November 2027](https://docs.aws.amazon.com/systems-manager/latest/userguide/verify-agent-signature.html).
 
 <a id="your-own-packages-amazon-cloudwatch-agent"></a>
 
@@ -431,7 +472,7 @@ The interface endpoints are billed per hour, also without a running build server
 
 The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests. The revocation check runs in a CloudFront function that reads a KeyValueStore at every new connection, both are billed per use after their free tier.
 
-Automatic updates add one short Lambda run per day. More important are the additional builds and releases: every release is stored in all your Regions. `KEEP_RELEASES` limits their number.
+Automatic updates add one short Lambda run per day. More important are the additional builds and releases: every release is stored in all your Regions. `KEEP_RELEASES` limits their number. The search for new versions of both agents adds one short CodeBuild run per day.
 
 ## Clean up
 
@@ -441,6 +482,7 @@ Delete the stacks in this order. Wait until one is gone before you delete the ne
 aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-external                   # if you use it
 aws cloudformation delete-stack --region eu-west-1 --stack-name gentoo-client                     # in every client Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-updates-arm64-base         # in every build Region, if you use it
+aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-agents                     # in the first build Region, if you use it
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-servers-arm64-base         # in every build Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-jobs-arm64-base            # in every build Region
 aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-infrastructure             # in all Regions
@@ -454,7 +496,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Whoever can run commands on a build server can sign packages. Restrict the access to Session Manager and Run Command for these instances.
 - Whoever has `external-ca/ca.key` can issue client certificates that CloudFront accepts. Keep the key offline and use this CA for nothing else.
 - A client certificate allows a server to read all releases and to request the packages in `allowed`. It gives no access to AWS. Use one certificate per server, so you can revoke a single one.
-- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source code of both agents in `overlay/` are downloaded over HTTPS without a signature check.
+- Stage3 archives and cloud images are verified with the Gentoo release key, packages and repository snapshots with your own key. The SSM Agent for the official image and the source code of both agents in `overlay/` are downloaded over HTTPS without a signature check. The `-bin` packages are verified with the keys of AWS.
 
 ## Tested
 
@@ -464,6 +506,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Minimal and hardened images in us-west-2 with Linux 6.18.68: start and a reboot through EC2 on T9g, T4g, T8i, T3 and T3a, volumes and network interfaces attached and detached at run time on T9g, T8i and T3a, Session Manager and the CloudWatch agent on T9g and T8i, and updates with a new kernel. Larger instance sizes and other families were not tested.
 - Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart, the way back with `withdraw`, and the mail of the alarm. In eu-north-1: the check after a takeover of `arm64-base`, and check and build of `amd64-base` with a client that updates by the timer. With `arm64-minimal` and `arm64-minimal-hardened` in us-west-2: a new kernel by the timer and the way back. With a separate target in us-west-2 and `KEEP_RELEASES=2`: the removal of old releases.
 - The protection of the SSM Agent against `AWS-UpdateSSMAgent` in us-west-2 on arm64: with the base AMI from `ami.sh prepare`, with an update of a minimal client to the new package, and with a new minimal AMI.
+- New versions of the SSM Agent with a separate arm64 target in us-west-2: search, check, build, the mail for a version that cannot be built, update of a client with Run Command and the way back. For the CloudWatch agent, only the search ran, with an older version that the build server then left out. On the same client: both `-bin` packages, and the SSM Agent as a package on the base AMI. On amd64, only the signatures of the `-bin` packages were checked.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

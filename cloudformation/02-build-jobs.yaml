@@ -270,6 +270,9 @@ Resources:
                   - Fn::Sub:
                       - '${BucketArn}/distfiles/*'
                       - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+                  - Fn::Sub:
+                      - '${BucketArn}/agents/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
               - Sid: WritePackagesAndLogs
                 Effect: Allow
                 Action: 's3:PutObject'

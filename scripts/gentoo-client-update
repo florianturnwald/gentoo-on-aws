@@ -100,7 +100,7 @@ for p in sys-kernel/gentoo-kernel sys-kernel/gentoo-kernel-bin sys-libs/glibc sy
   done
 done
 mapfile -t services < <(for m in "$R"/proc/[0-9]*/maps; do
-  if grep -qE ' (/usr)?/(lib|lib64|bin|sbin)/[^ ]* \(deleted\)$' "$m" 2>/dev/null; then sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' "${m%maps}cgroup" 2>/dev/null; fi
+  if grep -qE ' ((/usr)?/(lib|lib64|bin|sbin)|/opt)/[^ ]* \(deleted\)$' "$m" 2>/dev/null; then sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' "${m%maps}cgroup" 2>/dev/null; fi
 done | grep -v '^gentoo-client-update\.service$' | sort -u)
 
 # Every kernel version has its own slot. Keep the one of the release and the one that is running
@@ -133,13 +133,27 @@ for p in gentoo-kernel gentoo-kernel-bin; do
   done
 done
 
+# both agents are restarted at the end, they do not need a restart of the system
+agents=(); others=()
+for s in ${services[@]+"${services[@]}"}; do
+  case $s in amazon-ssm-agent.service|amazon-cloudwatch-agent.service) agents+=("$s") ;; *) others+=("$s") ;; esac
+done
+services=(${others[@]+"${others[@]}"})
+
 [ ${#services[@]} -eq 0 ] || say "these services still use replaced files: ${services[*]}"
 [ ${#old[@]} -eq 0 ] || say "replaced since the last start of the system: ${old[*]}"
 if [ $((${#old[@]} + ${#services[@]} + ${#back[@]})) -gt 0 ]; then
   if [ "$AUTO_REBOOT" = yes ]; then
     for k in ${back[@]+"${back[@]}"}; do drop_kernel "${k% *}" "${k#* }"; done
-    say "restart"; systemctl reboot
+    say "restart"; systemctl reboot; exit
   else
     say "a restart is needed: \"gentoo-client-update reboot\" does it now, AUTO_REBOOT=yes every time"
   fi
+fi
+
+# The last step, because this script can be part of a command that the SSM Agent runs
+if [ ${#agents[@]} -gt 0 ]; then
+  say "restart ${agents[*]}"; systemctl daemon-reload; systemctl try-restart "${agents[@]}"
+  sleep "${SETTLE:-10}"
+  for s in "${agents[@]}"; do systemctl is-active --quiet "$s" || { say "$s does not run after the update" >&2; exit 1; }; done
 fi

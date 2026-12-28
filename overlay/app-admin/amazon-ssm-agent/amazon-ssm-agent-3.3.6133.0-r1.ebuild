@@ -18,6 +18,7 @@ KEYWORDS="amd64 arm64"
 RESTRICT="mirror strip test"
 
 RDEPEND="
+	!app-admin/amazon-ssm-agent-bin
 	app-admin/sudo
 	app-misc/ca-certificates
 	sys-apps/shadow
@@ -61,5 +62,8 @@ pkg_postinst() {
 	# system
 	if systemctl --root="${ROOT:-/}" --quiet is-enabled amazon-ssm-agent.service 2>/dev/null; then
 		systemctl --root="${ROOT:-/}" enable amazon-ssm-agent.service
+	fi
+	if [[ -z ${REPLACING_VERSIONS} && -e ${EROOT}/etc/systemd/system/amazon-ssm-agent.service ]]; then
+		elog "The unit file in /etc/systemd/system stays in use. It starts the same binary."
 	fi
 }

@@ -23,6 +23,7 @@ KEYWORDS="amd64 arm64"
 RESTRICT="fetch strip test"
 
 RDEPEND="
+	!app-admin/amazon-cloudwatch-agent-bin
 	acct-group/cwagent
 	acct-user/cwagent
 	app-misc/ca-certificates

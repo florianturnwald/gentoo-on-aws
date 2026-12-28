@@ -1,5 +1,6 @@
 # Packages that clients may request
 app-admin/amazon-cloudwatch-agent
+app-admin/amazon-ssm-agent
 app-editors/vim
 app-misc/tmux
 dev-vcs/git

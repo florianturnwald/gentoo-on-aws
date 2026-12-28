@@ -1,0 +1,86 @@
+#!/bin/bash
+# Looks once a day for a new version of the SSM Agent and the CloudWatch agent and puts the source into the package buckets.
+# Runs in AWS CodeBuild outside of the VPC, because github.com has no IPv6 address. Nothing is compiled or signed here, and
+# only archives and their checksums are written. The build server makes the new ebuild from the one in overlay/.
+# Needs BUCKETS, the package buckets of the build Regions
+set -euo pipefail
+export AWS_PAGER="" LC_ALL=C.UTF-8
+read -ra buckets <<<"${BUCKETS:?}"
+W=${WORK:-/tmp/agent-sources}; KEEP=${KEEP_VERSIONS:-3}
+GITHUB=${GITHUB:-https://github.com/aws}
+say() { echo "agent-sources: $*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+region() { local r=${1#gentoo-packages-}; echo "${r#*-}"; } # gentoo-packages-ACCOUNT-REGION
+# The version files of the Region. The bucket without a Region in its name gets new versions of the CloudWatch agent later
+r=$(region "${buckets[0]}")
+SSM_VERSION=${SSM_VERSION:-https://s3.$r.amazonaws.com/amazon-ssm-$r/latest/VERSION}
+CWA_VERSION=${CWA_VERSION:-https://amazoncloudwatch-agent-$r.s3.$r.amazonaws.com/info/latest/CWAGENT_VERSION}
+s3() { local b=$1; shift; aws s3 "$@" --region "$(region "$b")" --only-show-errors; }
+exists() { aws s3api head-object --region "$(region "$1")" --bucket "$1" --key "$2" >/dev/null 2>&1; } # BUCKET KEY
+
+latest() { # PACKAGE, the version that AWS offers for download
+  local v url=$SSM_VERSION
+  [ "$1" = amazon-ssm-agent ] || url=$CWA_VERSION
+  v=$(curl -fsS --retry 3 --max-time 30 "$url" | tr -d '[:space:]')
+  v=${v%b[0-9]*}      # the CloudWatch agent adds a build number
+  [[ $v =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || die "unexpected version of $1"
+  echo "$v"
+}
+
+entry() { # FILE..., the lines for the Manifest
+  local f
+  for f; do
+    echo "DIST $f $(stat -c %s "$W/$f") BLAKE2B $(b2sum < "$W/$f" | cut -d' ' -f1) SHA512 $(sha512sum < "$W/$f" | cut -d' ' -f1)"
+  done
+}
+
+modules() { # P, the Go modules of the CloudWatch agent, checked against go.sum and the Go checksum database
+  command -v go >/dev/null || dnf install -y -q golang >/dev/null
+  rm -rf "$W/src"; mkdir "$W/src"; tar -xzf "$W/$1.tar.gz" -C "$W/src"
+  (
+    cd "$W/src/$1"
+    export GOPATH="$W/go" GOCACHE="$W/go-build" GOFLAGS=-modcacherw GOTOOLCHAIN=auto GOWORK=off
+    export GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} GOSUMDB=${GOSUMDB:-sum.golang.org}
+    go mod vendor
+    [ -s vendor/modules.txt ]
+  ) || die "cannot collect the Go modules of $1"
+  # fixed order, owner and time: the same input gives the same archive
+  tar -C "$W/src" --sort=name --owner=0 --group=0 --numeric-owner --mtime='2000-01-01 00:00:00Z' --format=gnu \
+    -cf - "$1/vendor" | xz -6 -T0 > "$W/$1-vendor.tar.xz"
+  rm -rf "$W/src" "$W/go" "$W/go-build"
+}
+
+update() { # PACKAGE
+  local p=$1 v P tag files b f old="$W/$1.old" new="$W/$1.new" missing="" versions
+  v=$(latest "$p"); P=$p-$v; tag=$v; files=("$P.tar.gz")
+  if [ "$p" = amazon-cloudwatch-agent ]; then tag=v$v; files+=("$P-vendor.tar.xz"); fi
+  if exists "${buckets[0]}" "agents/$p/Manifest"; then s3 "${buckets[0]}" cp "s3://${buckets[0]}/agents/$p/Manifest" "$old"; else : > "$old"; fi
+  if grep -q "^DIST $P\.tar\.gz " "$old"; then
+    for b in "${buckets[@]}"; do for f in "agents/$p/Manifest" "${files[@]/#/distfiles/}"; do exists "$b" "$f" || missing=yes; done; done
+    if [ -z "$missing" ]; then say "$P is already in the buckets"; return; fi      # otherwise the last run was interrupted
+  elif exists "${buckets[0]}" "distfiles/$P.tar.gz"; then
+    say "$P belongs to an ebuild in overlay/"; return
+  fi
+  versions=$(sed -nE "s/^DIST $p-([0-9.]+)\.tar\.gz .*/\1/p" "$old")
+  if [ "$(printf '%s\n' "$versions" "$v" | sort -V | tail -1)" != "$v" ]; then say "$P is older than the last one"; return; fi
+
+  say "$P is new"
+  curl -fsSL --retry 3 --max-time 600 -o "$W/$P.tar.gz" "$GITHUB/$p/archive/refs/tags/$tag.tar.gz" || die "$GITHUB/$p has no source for $tag"
+  [ "$(tar -tzf "$W/$P.tar.gz" | cut -d/ -f1 | sort -u)" = "$P" ] || die "unexpected content in $P.tar.gz"
+  [ "$p" != amazon-cloudwatch-agent ] || modules "$P"
+  # the versions before stay, so the build server can go back if it cannot compile the new one
+  versions=$(printf '%s\n' "$versions" "$v" | grep . | sort -uV | tail -n "$KEEP")
+  { entry "${files[@]}"; while read -r f; do [ "$f" = "$v" ] || grep "^DIST $p-${f//./\\.}[-.][tv]" "$old"; done <<<"$versions"; } | sort > "$new"
+  for b in "${buckets[@]}"; do      # the list first: without its files the build server ignores a version
+    s3 "$b" cp "$new" "s3://$b/agents/$p/Manifest"
+    for f in "${files[@]}"; do s3 "$b" cp "$W/$f" "s3://$b/distfiles/$f"; done
+    while read -r f; do s3 "$b" rm "s3://$b/distfiles/$f"; done < <(comm -13 <(awk '{print $2}' "$new" | sort) <(awk '{print $2}' "$old" | sort))
+  done
+  say "$P is in the buckets"
+}
+
+mkdir -p "$W"; rc=0
+for p in amazon-ssm-agent amazon-cloudwatch-agent; do      # a problem with one must not stop the other
+  set +e; ( set -e; update "$p" ); [ $? -eq 0 ] || rc=1; set -e
+done
+exit $rc

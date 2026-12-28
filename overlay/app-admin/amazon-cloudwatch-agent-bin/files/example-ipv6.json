@@ -1,0 +1,36 @@
+{
+  "agent": {
+    "metrics_collection_interval": 60,
+    "run_as_user": "root",
+    "use_dualstack_endpoint": true
+  },
+  "metrics": {
+    "namespace": "Gentoo/Clients",
+    "append_dimensions": {
+      "InstanceId": "${aws:InstanceId}"
+    },
+    "metrics_collected": {
+      "mem": {
+        "measurement": ["mem_used_percent"]
+      },
+      "disk": {
+        "measurement": ["disk_used_percent"],
+        "resources": ["/"],
+        "drop_device": true
+      }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/emerge.log",
+            "log_group_name": "/gentoo/clients",
+            "log_stream_name": "{instance_id}/emerge.log"
+          }
+        ]
+      }
+    }
+  }
+}

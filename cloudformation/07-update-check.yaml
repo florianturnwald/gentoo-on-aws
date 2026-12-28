@@ -124,13 +124,16 @@ Resources:
                   - Fn::Sub:
                       - '${BucketArn}/releases/${Target}/*/packages/Packages'
                       - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
+                  - Fn::Sub:
+                      - '${BucketArn}/agents/*'
+                      - BucketArn: !ImportValue Gentoo-Package-Bucket-Arn
               - Sid: ReadOwnerAndKnownVersions
                 Effect: Allow
                 Action: 'dynamodb:GetItem'
                 Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/gentoo-builds'
                 Condition:
                   'ForAllValues:StringEquals':
-                    'dynamodb:LeadingKeys': [!Sub 'owner#${Target}', !Sub 'updates#${Target}']
+                    'dynamodb:LeadingKeys': [!Ref Target, !Sub 'owner#${Target}', !Sub 'updates#${Target}']
               - Sid: RememberVersions
                 Effect: Allow
                 Action: 'dynamodb:PutItem'
@@ -184,7 +187,7 @@ Resources:
             Fn::ImportValue: !Sub 'Gentoo-${Target}-Build-Queue'
       Code:
         ZipFile: |
-          import json, os, re, time, urllib.request, xml.etree.ElementTree as ET, boto3
+          import functools, json, os, re, time, urllib.request, xml.etree.ElementTree as ET, boto3
           E = os.environ
           T, ME = E["TARGET"], E["AWS_REGION"]
           table = boto3.resource("dynamodb").Table("gentoo-builds")
@@ -221,6 +224,21 @@ Resources:
                   raise ValueError("the feed is empty")
               return [(e.findtext(ATOM + "title", "").strip(), e.findtext(ATOM + "updated", "")) for e in entries]
 
+          def agents(have):  # newer versions of the agents, scripts/agent-sources puts them into the bucket. Optional
+              for name in ("amazon-cloudwatch-agent", "amazon-ssm-agent"):
+                  package = "app-admin/" + name
+                  if package not in have:
+                      continue
+                  try:
+                      text = s3.get_object(Bucket=E["BUCKET"], Key=f"agents/{name}/Manifest")["Body"].read().decode()
+                  except s3.exceptions.ClientError as e:
+                      if e.response["Error"]["Code"] in ("NoSuchKey", "AccessDenied"):
+                          continue
+                      raise
+                  versions = sorted(re.findall(rf"^DIST {name}-(\d+(?:\.\d+)+)\.tar\.gz ", text, re.M), key=functools.cmp_to_key(compare))
+                  if versions and all(compare(versions[-1], v) > 0 for v in have[package]):
+                      yield name, versions[-1]
+
           def handler(event, context):
               owner = table.get_item(Key={"target": "owner#" + T, "item": "region"}).get("Item", {}).get("region") or E["HOME_REGION"]
               out = {"target": T, "region": ME, "owner": owner}
@@ -241,6 +259,8 @@ Resources:
                       if all(compare(m[2], v) < 0 for v in have[m[1]]):
                           continue  # an older series, for example another longterm kernel
                       (new if updated < limit else later).append(title)
+                  waiting = list(agents(have))
+                  new += [f"app-admin/{name}-{v}" for name, v in waiting]
                   key = {"target": "updates#" + T, "item": "feed"}
                   seen = table.get_item(Key=key).get("Item", {}).get("seen", [])
                   fresh = [p for p in new if p not in seen]
@@ -250,7 +270,17 @@ Resources:
                       # every version starts only one build, also if the configuration of the target masks it
                       table.put_item(Item={**key, "seen": new, "release": build, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                       out["job"] = True
+                  # the build server went back to the version before: one error per version, so the alarm sends a mail
+                  for name, v in waiting:
+                      state = table.get_item(Key={"target": T, "item": "AGENT#" + name}).get("Item", {})
+                      told = {**key, "item": "AGENT#" + name}
+                      if (state.get("status"), state.get("build")) == ("failed", v) and not event.get("dryRun"):
+                          if table.get_item(Key=told).get("Item", {}).get("version") != v:
+                              table.put_item(Item={**told, "version": v})
+                              out.setdefault("failed", []).append(f"{name}-{v}")
               print(json.dumps(out))
+              if out.get("failed"):
+                  raise RuntimeError(f"{T} is built without {', '.join(out['failed'])}, see the build logs")
               return out
       Tags:
         - Key: CREATED_BY
@@ -329,7 +359,7 @@ Resources:
   CheckFailedAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: The check for new stable versions failed, for example because the feed was not available
+      AlarmDescription: The check for new versions failed, or the build server had to leave out a new agent version. The log of the function has the reason
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions:

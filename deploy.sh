@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET | updates REGION TARGET | withdraw REGION TARGET [RELEASE] | external REGION [FAILOVER_REGION] | revoke REGION SERIAL
+# Deploys the infrastructure without build servers and clients. Usage: deploy.sh infrastructure | jobs REGION TARGET ARCH | key | config TARGET | servers REGION TARGET AMI | build REGION TARGET | progress REGION TARGET | client REGION TARGET AMI | status TARGET | takeover REGION TARGET | updates REGION TARGET | agents | withdraw REGION TARGET [RELEASE] | external REGION [FAILOVER_REGION] | revoke REGION SERIAL
 # Settings: settings.env, see settings.env.example
 set -euo pipefail
 cd "$(dirname "$0")/cloudformation"
@@ -135,7 +135,9 @@ case "${1:-}" in
       aws s3 cp --region "$PRIMARY" ../overlay/profiles/minimal/package.use "s3://gentoo-packages-$account-$PRIMARY/config/$2/portage/package.use/minimal"
       aws s3 sync --region "$PRIMARY" --delete ../kernel/ "s3://gentoo-packages-$account-$PRIMARY/config/$2/kernel/" ;;
     esac
-    if [ -f ../overlay/app-admin/amazon-cloudwatch-agent/Manifest ]; then
+    # the ebuild that compiles the CloudWatch agent needs the Manifest from "sources.sh create". A target without this package does not, for example one with the -bin packages
+    lists=("../config/$2/allowed" "../config/$2/world" "../config/$2/buildonly")
+    if [ -f ../overlay/app-admin/amazon-cloudwatch-agent/Manifest ] || ! grep -qsx app-admin/amazon-cloudwatch-agent "${lists[@]}"; then
       aws s3 sync --region "$PRIMARY" --delete ../overlay/ "s3://gentoo-packages-$account-$PRIMARY/config/$2/overlay/"
     else
       echo "overlay/ is not uploaded, it needs the distfiles first: bash sources.sh create" >&2
@@ -161,6 +163,23 @@ case "${1:-}" in
     # shows what the check would do, without a build job
     out=$(mktemp); aws lambda invoke --region "$2" --function-name "gentoo-updates-$3" --cli-binary-format raw-in-base64-out --payload '{"dryRun":true}' "$out" >/dev/null
     cat "$out"; echo; rm -f "$out"
+    ;;
+  agents)    # optional: daily search for new versions of both agents, once for all targets. Needs ADMIN_ARN in the infrastructure stack
+    [ $# -eq 1 ] || { echo "Usage: $0 agents" >&2; exit 1; }
+    account=$(aws sts get-caller-identity --query Account --output text)
+    aws s3 cp --region "$PRIMARY" --only-show-errors ../scripts/agent-sources "s3://gentoo-packages-$account-$PRIMARY/agents/agent-sources"
+    optional=()      # this template has no admin access
+    deploy "$PRIMARY" gentoo-agents 08-agent-sources.yaml SecondBuildRegion="$SECOND" \
+      ${ALARM_EMAIL:+"AlarmEmail=$ALARM_EMAIL"} ${SEARCH_STATE:+"SearchState=$SEARCH_STATE"} ${SEARCH_EXPRESSION:+"SearchExpression=$SEARCH_EXPRESSION"}
+    # the first search at once, with its result
+    id=$(aws codebuild start-build --region "$PRIMARY" --project-name gentoo-agent-sources --query build.id --output text)
+    while sleep "${POLL:-10}"; do
+      read -r status log < <(aws codebuild batch-get-builds --region "$PRIMARY" --ids "$id" --query 'builds[0].[buildStatus,logs.streamName]' --output text)
+      [ "$status" = IN_PROGRESS ] || break
+    done
+    aws logs get-log-events --region "$PRIMARY" --log-group-name /aws/codebuild/gentoo-agent-sources --log-stream-name "$log" \
+      --query 'events[].message' --output text | tr '\t' '\n' | grep -a 'agent-sources: \|^curl' || true
+    echo "$status"; [ "$status" = SUCCEEDED ]
     ;;
   withdraw)  # makes the release before the current one (or RELEASE) active again, needs ADMIN_ARN in the infrastructure stack
     { [ $# -eq 3 ] || [ $# -eq 4 ]; } || { echo "Usage: $0 withdraw REGION TARGET [RELEASE]" >&2; exit 1; }
