@@ -42,10 +42,14 @@ owned() { # true if this Region is responsible for the target, the health check 
 
 in_chroot() { chroot "$C" /usr/bin/env -i HOME=/root TERM=dumb PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 "$@"; }
 
-unmount_chroot() { if mountpoint -q "$C/proc" 2>/dev/null; then umount -R -l "$C"/{dev,sys,proc} || true; fi; }
+unmount_chroot() { # after a failed build, the two package directories are still mounted
+  local d; for d in var/cache/binpkgs var/cache/distfiles dev sys proc; do
+    if mountpoint -q "$C/$d" 2>/dev/null; then umount -R -l "$C/$d" || true; fi
+  done
+}
 
 prepare_chroot() {
-  unmount_chroot; rm -rf "$C"; mkdir -p "$C" "$W"/{pkg,dist,config,dl}
+  unmount_chroot; rm -rf --one-file-system "$C"; mkdir -p "$C" "$W"/{pkg,dist,config,dl}
   aws s3 sync --only-show-errors --delete "$S3/config/$TARGET/" "$W/config/"
   . "$W/config/target.conf"; : "${STAGE3:?}" "${PROFILE:?}"
   local arch=${STAGE3%%-*} rel
