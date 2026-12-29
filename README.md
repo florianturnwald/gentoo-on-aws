@@ -18,6 +18,8 @@ Gentoo compiles packages from source. On every single instance this costs time a
 
 Gentoo also offers official binary packages. Your own build servers are useful if you want your own USE flags, `CFLAGS`, package selection or signing key.
 
+One part needs no build server: the [root file system of an instance on FSx for NetApp ONTAP](#fsx-root) uses only the VPC and a Gentoo AMI.
+
 This repository is meant for people who run Gentoo on EC2 or want to try it, and as an example of how these AWS services work together. It belongs to the AWS re:Post article series "Gentoo on AWS":
 
 1. [Building a Gentoo base AMI from the official cloud image](https://repost.aws/articles/ARJas5plOBSgG11QRUpwpIzQ/building-a-gentoo-base-ami-from-the-official-cloud-image-example-graviton-t9g-ssm-only)
@@ -59,6 +61,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/07-update-check.yaml` | Optional: daily check for new stable versions, once per build target |
 | `cloudformation/08-agent-sources.yaml` | Optional: daily search for [new versions of both agents](#agents), once for all targets |
 | `cloudformation/09-enclave-key.yaml` | Optional: KMS key for the [signing key in a Nitro Enclave](#enclave) |
+| `cloudformation/10-fsx-root.yaml` | Optional: Multi-AZ file system, subnets and helper instance for the [root file system on FSx for ONTAP](#fsx-root) |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
@@ -74,9 +77,11 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `scripts/agent-sources` | Collects the source of new agent versions, runs in CodeBuild |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
 | `enclave/` | Optional: builds the image of the enclave, loads the signing key and connects it with GnuPG |
+| `fsx-root/` | Optional: prepares the helper instance, copies Gentoo to the LUN and maps the LUN to one instance |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
 | `deploy.sh` | Deploys the templates in the right order |
 | `ami.sh` | Builds the AMI of the build servers and clients |
+| `fsx-root.sh` | Starts and moves instances with the root file system on FSx for ONTAP |
 | `minimal-ami.sh` | Builds an AMI from the packages of a minimal target |
 | `official-image.sh` | Registers the official Gentoo cloud image as an AMI, if you have no base AMI yet |
 | `sources.sh` | Creates the distfiles for the packages in `overlay/` |
@@ -525,6 +530,45 @@ BINPKG_GPG_SIGNING_GPG_HOME=$GNUPGHOME BINPKG_GPG_SIGNING_KEY=FINGERPRINT gpkg-s
 
 A new version of GnuPG, Python, OpenSSL, glibc or any other library in the image changes PCR0. Add the new value to `Measurements` before you load the key with the new image, separated by a comma, and remove the old one afterwards.
 
+<a id="fsx-root"></a>
+
+## Root file system on FSx for ONTAP
+
+Optional, and independent of the build servers. A Gentoo instance starts with iPXE from a 1 GiB EBS volume, its root file system is on an iSCSI LUN in a Multi-AZ file system. If its Availability Zone fails, an instance in another zone starts from the same LUN.
+
+**FSx is billed as long as it exists:** about 0.56 USD per hour for the smallest Multi-AZ file system in us-west-2 (Dec 2026), without instances. Delete the stack after a test.
+
+You need the stack `gentoo-infrastructure` in the Region and a Gentoo AMI for arm64 with SSM Agent and AWS CLI, for example from `ami.sh`. The new subnets take the third /24 network of this VPC, `10.60.2.0/24` in a client Region. I tested it in the VPC of a client Region only.
+
+`prepare` installs `sys-block/open-iscsi`, `sys-fs/multipath-tools` and `sys-fs/dosfstools` on the helper instance. With an AMI from `ami.sh` they come from the Gentoo servers. I did not test an AMI that is bound to your build servers: there, the three packages and their dependencies have to be part of the release first.
+
+```bash
+bash fsx-root.sh us-west-2 stack ami-0123456789abcdef0      # subnets, network ACLs, helper instance, file system
+bash fsx-root.sh us-west-2 prepare                          # packages on the helper instance, LUN and igroups
+bash fsx-root.sh us-west-2 copy                             # copies the Gentoo of the helper instance to the LUN
+bash fsx-root.sh us-west-2 move a                           # maps the LUN to instance A
+bash fsx-root.sh us-west-2 start a
+bash fsx-root.sh us-west-2 show a
+```
+
+An outage and the takeover in zone B:
+
+```bash
+bash fsx-root.sh us-west-2 counter a                        # test service, writes one line per second to /root/counter.log
+bash fsx-root.sh us-west-2 outage zone                      # network ACLs block zone A. outage path: only one path of A
+bash fsx-root.sh us-west-2 start b                          # waits in iPXE until it gets the LUN
+bash fsx-root.sh us-west-2 move b                           # takes the LUN away from A first
+bash fsx-root.sh us-west-2 show b
+bash fsx-root.sh us-west-2 outage off
+```
+
+- The LUN is always mapped to one instance. Never change this by hand: two instances with the same ext4 file system destroy it.
+- Before a planned move, stop the running instance first.
+- `copy` deletes everything on the LUN.
+- After the outage, stop instance A with `aws ec2 stop-instances --skip-os-shutdown --instance-ids ID`. It has lost its root file system and cannot shut down. After that, `move a` and `start a` bring the server back to zone A.
+
+Clean up: `outage off`, terminate `gentoo-root-a` and `gentoo-root-b`, then delete the stack `gentoo-fsx-root`. FSx makes a final backup when CloudFormation deletes the volume. Delete it separately, it is billed too.
+
 ## Costs
 
 The interface endpoints are billed per hour, also without a running build server: about 30 USD per month and build Region with one Availability Zone. A setup without a standby Region (`SECOND=none`) halves this. Compute, storage, data transfer between Regions, DynamoDB and the optional CloudWatch data are billed in addition.
@@ -571,6 +615,7 @@ The stack `gentoo-enclave-key` also keeps its KMS key. Without this key, nobody 
 - The protection of the SSM Agent against `AWS-UpdateSSMAgent` in us-west-2 on arm64: with the base AMI from `ami.sh prepare`, with an update of a minimal client to the new package, and with a new minimal AMI.
 - New versions of the SSM Agent with a separate arm64 target in us-west-2: search, check, build, the mail for a version that cannot be built, update of a client with Run Command and the way back. For the CloudWatch agent, only the search ran, with an older version that the build server then left out. On the same client: both `-bin` packages, and the SSM Agent as a package on the base AMI. On amd64, only the signatures of the `-bin` packages were checked.
 - Signing key in the enclave on `m7g.large` in us-west-2: Nitro CLI from the build server, image built twice with the same PCR0, key created and loaded, package signed, export refused, and three calls to KMS that have to fail. Driver and signing also on `m6a.xlarge`, without KMS.
+- Root file system on FSx for ONTAP in us-west-2 on `t9g.small` with Linux 6.18.68: all steps of `fsx-root.sh` with a new file system, loss of one path, loss of zone A with takeover and way back, stop and start, and a failover of the file servers while Gentoo was running. An automatic takeover and amd64 were not tested.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.
