@@ -1,0 +1,702 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - root file system on FSx for NetApp ONTAP (iSCSI) in two Availability Zones, uses the VPC of 03-client-region.yaml or 01-build-region.yaml'
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Tags for all resources
+        Parameters:
+          - TagCreatedBy
+          - TagPurpose
+          - TagOwner
+      - Label:
+          default: Network
+        Parameters:
+          - Ec2ACidr
+          - Ec2BCidr
+          - FsxACidr
+          - FsxBCidr
+          - EndpointCidr
+      - Label:
+          default: Helper instance
+        Parameters:
+          - HelperImageId
+          - HelperInstanceType
+      - Label:
+          default: FSx for ONTAP (billed as long as it exists)
+        Parameters:
+          - CreateFileSystem
+          - ThroughputCapacity
+    ParameterLabels:
+      TagCreatedBy:
+        default: CREATED_BY
+      TagPurpose:
+        default: PURPOSE
+      TagOwner:
+        default: OWNER
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  Ec2ACidr:
+    Description: 'Private EC2 A Cidr, a free range of the Gentoo VPC e.g. 10.60.2.0/27 in a client Region or 10.50.2.0/27 in a build Region'
+    Type: String
+    Default: 10.60.2.0/27
+  Ec2BCidr:
+    Description: 'Private EC2 B Cidr e.g. 10.60.2.32/27'
+    Type: String
+    Default: 10.60.2.32/27
+  FsxACidr:
+    Description: 'Private FSx A Cidr e.g. 10.60.2.64/27, preferred file server'
+    Type: String
+    Default: 10.60.2.64/27
+  FsxBCidr:
+    Description: 'Private FSx B Cidr e.g. 10.60.2.96/27, standby file server'
+    Type: String
+    Default: 10.60.2.96/27
+  EndpointCidr:
+    Description: 'Floating addresses of the file system, inside the VPC Cidr and outside of the subnets e.g. 10.60.2.192/26'
+    Type: String
+    Default: 10.60.2.192/26
+  HelperImageId:
+    Description: 'Gentoo AMI for arm64 with SSM Agent and AWS CLI'
+    Type: AWS::EC2::Image::Id
+  HelperInstanceType:
+    Description: 'Instance type of the helper instance'
+    Type: String
+    Default: t9g.small
+    AllowedValues:
+      - t9g.small
+      - t9g.medium
+      - t4g.small
+      - t4g.medium
+  CreateFileSystem:
+    Description: 'no: only network and helper instance (stage 1), yes: also the file system (stage 2)'
+    Type: String
+    Default: 'no'
+    AllowedValues: ['no', 'yes']
+  ThroughputCapacity:
+    Description: 'MBps. A change triggers a failover and a failback of the file servers'
+    Type: Number
+    Default: 128
+    AllowedValues: [128, 256]
+
+Conditions:
+  HasFileSystem: !Equals [!Ref CreateFileSystem, 'yes']
+
+Resources:
+  # --- Network: own subnets in the Gentoo VPC, EC2 and FSx separated in both zones, because network ACLs only work between
+  # subnets. The other instances of the VPC are not affected. The only way out is IPv6 through the egress-only internet
+  # gateway of the VPC, the first two /64 networks belong to its own subnets
+  SubnetEc2A:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref Ec2ACidr
+      Ipv6CidrBlock: !Select [2, !Cidr [!ImportValue Gentoo-VPC-Ipv6Cidr, 4, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ec2-a
+
+  SubnetEc2B:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref Ec2BCidr
+      Ipv6CidrBlock: !Select [3, !Cidr [!ImportValue Gentoo-VPC-Ipv6Cidr, 4, 64]]
+      AssignIpv6AddressOnCreation: true
+      MapPublicIpOnLaunch: false
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ec2-b
+
+  SubnetFsxA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref FsxACidr
+      MapPublicIpOnLaunch: false
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ontap-a
+
+  SubnetFsxB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref FsxBCidr
+      MapPublicIpOnLaunch: false
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ontap-b
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-private
+        # FSx changes the routes of the floating addresses during a failover, it needs this tag for that
+        - Key: AmazonFSx
+          Value: ManagedByAmazonFSx
+
+  PrivateIpv6Route:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      EgressOnlyInternetGatewayId: !ImportValue Gentoo-Egress-Only-IGW
+
+  SubnetEc2ARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetEc2A
+      RouteTableId: !Ref PrivateRouteTable
+
+  SubnetEc2BRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetEc2B
+      RouteTableId: !Ref PrivateRouteTable
+
+  SubnetFsxARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetFsxA
+      RouteTableId: !Ref PrivateRouteTable
+
+  SubnetFsxBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetFsxB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # --- Simulated outage: associate these network ACLs with the subnets of zone A, and the default ACL again afterwards.
+  # One path lost: AclWithoutFsxA on EC2 A. Zone A lost: AclIsolated (no rule, blocks everything) on EC2 A and
+  # AclFsxAOutage on FSx A
+  AclWithoutFsxA:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-acl-no-path-to-fsx-a
+
+  AclWithoutFsxADenyIn:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: !Ref FsxACidr
+
+  AclWithoutFsxAIpv4In:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 200
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 0.0.0.0/0
+
+  AclWithoutFsxAIpv6In:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 210
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      Ipv6CidrBlock: '::/0'
+
+  AclWithoutFsxADenyOut:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: deny
+      Egress: true
+      CidrBlock: !Ref FsxACidr
+
+  AclWithoutFsxAIpv4Out:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 200
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+
+  AclWithoutFsxAIpv6Out:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclWithoutFsxA
+      RuleNumber: 210
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      Ipv6CidrBlock: '::/0'
+
+  AclIsolated:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-acl-isolated
+
+  # Counterpart for the subnet FSx A. Instance A is blocked completely, zone B only for iSCSI: the ONTAP API has a floating
+  # address that stays on the active file server in zone A, and the helper instance needs it to move the LUN
+  AclFsxAOutage:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !ImportValue Gentoo-VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-acl-fsx-a-outage
+
+  AclFsxAOutageDenyEc2AIn:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclFsxAOutage
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: deny
+      Egress: false
+      CidrBlock: !Ref Ec2ACidr
+
+  AclFsxAOutageDenyIscsiEc2BIn:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclFsxAOutage
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: deny
+      Egress: false
+      CidrBlock: !Ref Ec2BCidr
+      PortRange:
+        From: 3260
+        To: 3260
+
+  AclFsxAOutageAllowIn:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclFsxAOutage
+      RuleNumber: 200
+      Protocol: -1
+      RuleAction: allow
+      Egress: false
+      CidrBlock: 0.0.0.0/0
+
+  AclFsxAOutageDenyEc2AOut:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclFsxAOutage
+      RuleNumber: 100
+      Protocol: -1
+      RuleAction: deny
+      Egress: true
+      CidrBlock: !Ref Ec2ACidr
+
+  AclFsxAOutageAllowOut:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AclFsxAOutage
+      RuleNumber: 200
+      Protocol: -1
+      RuleAction: allow
+      Egress: true
+      CidrBlock: 0.0.0.0/0
+
+  # --- Security groups: no inbound rule on the instances, the file system accepts iSCSI and the ONTAP REST API from them
+  SGInstance:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo instances, no inbound rules
+      VpcId: !ImportValue Gentoo-VPC
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIpv6: '::/0'
+          Description: HTTPS over IPv6 - Systems Manager, Secrets Manager, Gentoo mirrors
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIpv6: '::/0'
+          Description: HTTP for Gentoo mirrors over IPv6
+        - IpProtocol: tcp
+          FromPort: 3260
+          ToPort: 3260
+          CidrIp: !ImportValue Gentoo-VPC-Cidr
+          Description: iSCSI inside the VPC
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !ImportValue Gentoo-VPC-Cidr
+          Description: ONTAP REST API inside the VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-instance
+
+  SGFileSystem:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: FSx for ONTAP, iSCSI and REST API from the Gentoo instances
+      VpcId: !ImportValue Gentoo-VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3260
+          ToPort: 3260
+          SourceSecurityGroupId: !Ref SGInstance
+          Description: iSCSI
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref SGInstance
+          Description: ONTAP REST API
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ontap
+
+  # --- Access: Session Manager for all instances, only the helper instance may read the password of fsxadmin
+  SsmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-ssm
+
+  SsmInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref SsmRole
+
+  HelperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: read-fsxadmin-password
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: !Ref AdminSecret
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-helper
+
+  HelperInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref HelperRole
+
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: 'Password of fsxadmin, generated, nobody has to type it'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fsxadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+        RequireEachIncludedType: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-fsxadmin
+
+  # --- Helper instance: prepares Gentoo for iSCSI, creates the LUN and copies the system. It is in zone B, because it
+  # also moves the LUN to the other instance when zone A is isolated
+  HelperInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - PrivateIpv6Route
+      - SubnetEc2BRouteTableAssociation
+    Properties:
+      ImageId: !Ref HelperImageId
+      InstanceType: !Ref HelperInstanceType
+      IamInstanceProfile: !Ref HelperInstanceProfile
+      SecurityGroupIds:
+        - !Ref SGInstance
+      SubnetId: !Ref SubnetEc2B
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      PropagateTagsToVolumeOnCreation: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # SSM Agent: use the dual-stack endpoints, the subnet has no IPv4 route to the internet
+          python3 - <<'PY'
+          import json
+          d = "/etc/amazon/ssm/"
+          c = json.load(open(d + "amazon-ssm-agent.json.template"))
+          c.setdefault("Agent", {}).update({"Region": "${AWS::Region}", "UseDualStackEndpoint": True})
+          json.dump(c, open(d + "amazon-ssm-agent.json", "w"), indent=4)
+          PY
+          systemctl restart amazon-ssm-agent
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-helper
+
+  # --- FSx for ONTAP, only in stage 2. The LUN and the igroup are created through the ONTAP REST API
+  FileSystem:
+    Type: AWS::FSx::FileSystem
+    Condition: HasFileSystem
+    DependsOn:
+      - SubnetFsxARouteTableAssociation
+      - SubnetFsxBRouteTableAssociation
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      FileSystemType: ONTAP
+      StorageCapacity: 1024
+      StorageType: SSD
+      SubnetIds:
+        - !Ref SubnetFsxA
+        - !Ref SubnetFsxB
+      SecurityGroupIds:
+        - !Ref SGFileSystem
+      OntapConfiguration:
+        DeploymentType: MULTI_AZ_1
+        PreferredSubnetId: !Ref SubnetFsxA
+        EndpointIpAddressRange: !Ref EndpointCidr
+        RouteTableIds:
+          - !Ref PrivateRouteTable
+        ThroughputCapacity: !Ref ThroughputCapacity
+        AutomaticBackupRetentionDays: 0
+        FsxAdminPassword: !Sub '{{resolve:secretsmanager:${AdminSecret}:SecretString:password}}'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-root
+
+  StorageVirtualMachine:
+    Type: AWS::FSx::StorageVirtualMachine
+    Condition: HasFileSystem
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      FileSystemId: !Ref FileSystem
+      Name: gentoo
+      RootVolumeSecurityStyle: UNIX
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-svm
+
+  Volume:
+    Type: AWS::FSx::Volume
+    Condition: HasFileSystem
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      # not gentoo_root: ONTAP gives this name to the root volume of the SVM
+      Name: gentoo_lun
+      VolumeType: ONTAP
+      OntapConfiguration:
+        StorageVirtualMachineId: !Ref StorageVirtualMachine
+        # required by CloudFormation, the volume is not used through NFS
+        JunctionPath: /gentoo_lun
+        SizeInMegabytes: '102400'
+        SecurityStyle: UNIX
+        StorageEfficiencyEnabled: 'true'
+        SnapshotPolicy: none
+        TieringPolicy:
+          Name: NONE
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-fsx-volume
+
+Outputs:
+  SubnetEc2A:
+    Description: 'Subnet of the first test instance'
+    Value: !Ref SubnetEc2A
+  SubnetEc2B:
+    Description: 'Subnet of the second test instance and of the helper instance'
+    Value: !Ref SubnetEc2B
+  AclWithoutFsxA:
+    Description: 'Network ACL that cuts the path to the file server in zone A'
+    Value: !Ref AclWithoutFsxA
+  AclIsolated:
+    Description: 'Network ACL that isolates the subnet completely'
+    Value: !Ref AclIsolated
+  AclFsxAOutage:
+    Description: 'Network ACL for the subnet FSx A, no iSCSI from both zones'
+    Value: !Ref AclFsxAOutage
+  SubnetFsxA:
+    Description: 'Subnet of the preferred file server'
+    Value: !Ref SubnetFsxA
+  SecurityGroupId:
+    Description: 'Security group of the test instance'
+    Value: !Ref SGInstance
+  InstanceProfile:
+    Description: 'Instance profile of the test instance'
+    Value: !Ref SsmInstanceProfile
+  HelperInstanceId:
+    Description: 'Helper instance'
+    Value: !Ref HelperInstance
+  AdminSecretArn:
+    Description: 'Secret with the password of fsxadmin'
+    Value: !Ref AdminSecret
+  FileSystemId:
+    Condition: HasFileSystem
+    Description: 'File system, the management address is management.ID.fsx.REGION.amazonaws.com'
+    Value: !Ref FileSystem
+  StorageVirtualMachineId:
+    Condition: HasFileSystem
+    Description: 'SVM, the iSCSI address is iscsi.SVM-ID.ID.fsx.REGION.amazonaws.com'
+    Value: !Ref StorageVirtualMachine
