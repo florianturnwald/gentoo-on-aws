@@ -9,9 +9,10 @@ add_dracutmodules+=" iscsi multipath systemd-networkd "
 add_drivers+=" ena iscsi_ibft scsi_dh_alua "
 install_items+=" /etc/iscsi/iscsid.conf /etc/multipath.conf "
 C
+# greedy: udev leaves every LUN to multipath, also one with a new WWID, for example after a restore from a backup
 cat > /etc/multipath.conf <<'C'
 defaults {
-    find_multipaths no
+    find_multipaths greedy
     user_friendly_names no
 }
 blacklist {
