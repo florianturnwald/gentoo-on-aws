@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Builds the enclave image from the installed Gentoo packages, without Docker.
+Usage: build-image signer.py signer.eif
+The same packages and the same signer.py give the same image and the same PCR0."""
+import gzip, json, os, platform, re, shutil, stat, struct, subprocess, sys, tempfile, zlib
+
+ARM = platform.machine() == "aarch64"
+BLOBS = os.environ.get("NITRO_CLI_BLOBS", "/usr/share/nitro_enclaves/blobs")
+PROGRAMS = ["gpg", "gpg-agent", "gpgconf", "openssl"]
+SKIP = re.compile(r"^(site-packages|test|ensurepip|idlelib|tkinter|turtledemo|config-.*|__pycache__|dist-packages)$")
+
+
+def cpio(top):
+    """initramfs archive with fixed inodes, owners and times"""
+    names = sorted(os.path.relpath(os.path.join(d, n), top) for d, dirs, files in os.walk(top) for n in dirs + files)
+    out = bytearray()
+    for i, name in enumerate(names + ["TRAILER!!!"], 1):
+        path, mode, data = os.path.join(top, name), 0, b""
+        if i <= len(names):
+            mode = os.lstat(path).st_mode
+            if stat.S_ISLNK(mode):
+                mode, data = 0o120777, os.readlink(path).encode()
+            elif stat.S_ISDIR(mode):
+                mode = 0o040755
+            else:
+                mode, data = 0o100755 if mode & 0o100 else 0o100644, open(path, "rb").read()
+        raw = name.encode() + b"\0"
+        out += b"070701" + b"".join(b"%08X" % v for v in (i, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0)) + raw
+        out += b"\0" * (-len(out) % 4) + data
+        out += b"\0" * (-len(out) % 4)
+    return gzip.compress(bytes(out), 6, mtime=0)
+
+
+def libraries(files):
+    found = {}
+    for f in files:
+        for line in subprocess.run(["ldd", f], capture_output=True, text=True).stdout.splitlines():
+            m = re.search(r"(?:=> )?(/\S+) \(0x", line)
+            if m:
+                found[os.path.basename(m[1])] = m[1]
+    return found
+
+
+def rootfs(top, signer):
+    for d in ("dev", "etc/ssl", "proc", "root", "run", "sys", "tmp", "usr/bin", "usr/lib", "usr/lib64", "var"):
+        os.makedirs(f"{top}/{d}")
+    for d in ("bin", "lib", "lib64"):
+        os.symlink("usr/" + d, f"{top}/{d}")
+    python, version = os.path.realpath(sys.executable), "python%d.%d" % sys.version_info[:2]
+    stdlib = os.path.dirname(os.path.realpath(os.__file__))
+    shutil.copy(python, f"{top}/usr/bin/python3")
+    shutil.copytree(stdlib, f"{top}/usr/lib/{version}", symlinks=False, ignore_dangling_symlinks=True,
+                    ignore=lambda d, names: [n for n in names if SKIP.match(n)])
+    programs = [os.path.realpath(shutil.which(p)) for p in PROGRAMS]
+    for name, path in zip(PROGRAMS, programs):
+        shutil.copy(path, f"{top}/usr/bin/{name}")
+    modules = [os.path.join(d, f) for d, _, files in os.walk(stdlib + "/lib-dynload") for f in files if f.endswith(".so")]
+    for name, path in libraries([python, *programs, *modules]).items():
+        # the dynamic linker has a fixed path in every program
+        shutil.copy(path, f"{top}/usr/lib/{name}" if ARM and name.startswith("ld-linux") else f"{top}/usr/lib64/{name}")
+    open(f"{top}/etc/ssl/openssl.cnf", "w").close()
+    with open(f"{top}/etc/passwd", "w") as f:
+        f.write("root:x:0:0:root:/root:/usr/bin/false\n")
+    with open(f"{top}/etc/group", "w") as f:
+        f.write("root:x:0:\n")
+    shutil.copy(signer, f"{top}/signer.py")
+
+
+def eif(sections):
+    """https://github.com/aws/aws-nitro-enclaves-image-format, version 4 of the format"""
+    offsets, sizes, body, pos = [], [], b"", 548
+    for kind, data in sections:
+        offsets.append(pos)
+        sizes.append(len(data))
+        body += struct.pack(">HHQ", kind, 0, len(data)) + data
+        pos += 12 + len(data)
+    fill = lambda values: values + [0] * (32 - len(values))
+    head = struct.pack(">4sHHQQHH32Q32QI", b".eif", 4, int(ARM), 1 << 30, 1 if ARM else 2, 0, len(sections), *fill(offsets), *fill(sizes), 0)
+    return head + struct.pack(">I", zlib.crc32(body, zlib.crc32(head))) + body
+
+
+def main(signer, target):
+    read = lambda name: open(f"{BLOBS}/{name}", "rb").read()
+    meta = {"ImageName": "gentoo-signer", "ImageVersion": "1", "DockerInfo": None, "CustomMetadata": None,
+            "BuildMetadata": {"BuildTime": "", "BuildTool": "build-image", "BuildToolVersion": "1", "OperatingSystem": "Gentoo", "KernelVersion": ""}}
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(tmp + "/boot/dev")
+        for name in ("init", "nsm.ko"):
+            shutil.copy(f"{BLOBS}/{name}", f"{tmp}/boot/{name}")
+            os.chmod(f"{tmp}/boot/{name}", 0o755)
+        os.makedirs(tmp + "/app/rootfs")
+        rootfs(tmp + "/app/rootfs", signer)
+        for name, text in (("cmd", "/usr/bin/python3\n-I\n/signer.py\n"), ("env", "PATH=/usr/bin\n")):
+            with open(f"{tmp}/app/{name}", "w") as f:
+                f.write(text)
+        image = eif([(1, read("Image" if ARM else "bzImage")), (2, read("cmdline").strip()), (5, json.dumps(meta).encode()),
+                     (3, cpio(tmp + "/boot")), (3, cpio(tmp + "/app"))])
+    with open(target, "wb") as f:
+        f.write(image)
+    print(f"{target}: {len(image) >> 20} MiB")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

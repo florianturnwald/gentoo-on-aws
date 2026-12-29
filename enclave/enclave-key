@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Connects the instance, AWS KMS and the enclave with the signing key.
+Usage: enclave-key new KMS_KEY DIR    creates a signing key in the enclave and stores it in DIR, encrypted
+       enclave-key load DIR           opens the stored key in a new enclave
+       enclave-key relay DIR          offers the key to gpg, needs GNUPGHOME, runs until you stop it
+DIR contains nothing secret. Only the enclave can open the key, because KMS checks its measurements."""
+import json, os, socket, subprocess, sys, threading
+
+AGENT, CONTROL = 5000, 5001
+
+
+def connect(port):
+    enclaves = json.loads(subprocess.check_output(["nitro-cli", "describe-enclaves"]))
+    if len(enclaves) != 1:
+        sys.exit(f"expected one running enclave, found {len(enclaves)}")
+    s = socket.socket(socket.AF_VSOCK)
+    s.connect((enclaves[0]["EnclaveCID"], port))
+    return s
+
+
+def ask(**request):
+    with connect(CONTROL) as s:
+        s.sendall(json.dumps(request).encode())
+        s.shutdown(socket.SHUT_WR)
+        text = b""
+        while part := s.recv(65536):
+            text += part
+    answer = json.loads(text)
+    if "error" in answer:
+        sys.exit("enclave: " + answer["error"])
+    return answer
+
+
+def kms(*args):
+    """Calls KMS with the attestation document. The answer is encrypted for the enclave, this program cannot read it."""
+    recipient = "KeyEncryptionAlgorithm=RSAES_OAEP_SHA_256,AttestationDocument=" + ask(op="attest")["document"]
+    done = subprocess.run(["aws", "kms", *args, "--recipient", recipient, "--output", "json"], stdout=subprocess.PIPE)
+    if done.returncode:
+        sys.exit(done.returncode)
+    return json.loads(done.stdout)
+
+
+def write(name, data):
+    with open(name, "wb") as f:
+        f.write(data)
+
+
+def new(key, folder):
+    from base64 import b64decode
+    os.makedirs(folder, exist_ok=True)
+    if os.listdir(folder):
+        sys.exit(f"{folder} is not empty")
+    data = kms("generate-data-key", "--key-id", key, "--key-spec", "AES_256")
+    answer = ask(op="new", key=data["CiphertextForRecipient"])
+    write(folder + "/data-key.kms", b64decode(data["CiphertextBlob"]))
+    write(folder + "/signing-key.gpg", b64decode(answer["sealed"]))
+    write(folder + "/public.asc", answer["public"].encode())
+    print("created", answer["fingerprint"])
+
+
+def load(folder):
+    from base64 import b64encode
+    data = kms("decrypt", "--ciphertext-blob", f"fileb://{folder}/data-key.kms")
+    with open(folder + "/signing-key.gpg", "rb") as f:
+        print("loaded", ask(op="load", key=data["CiphertextForRecipient"], sealed=b64encode(f.read()).decode())["fingerprint"])
+
+
+def pump(a, b):
+    try:
+        while part := a.recv(65536):
+            b.sendall(part)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def forward(client):
+    with client, connect(AGENT) as enclave:
+        threading.Thread(target=pump, args=(enclave, client), daemon=True).start()
+        pump(client, enclave)
+
+
+def relay(folder):
+    home = os.environ["GNUPGHOME"]
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    write(home + "/gpg.conf", b"no-autostart\n")
+    gpg = lambda *a, **k: subprocess.run(["gpg", "--batch", "--quiet", *a], check=True, stdout=subprocess.PIPE, **k).stdout.decode()
+    gpg("--import", folder + "/public.asc")
+    fpr = [x.split(":")[9] for x in gpg("--with-colons", "--show-keys", folder + "/public.asc").splitlines() if x.startswith("fpr")][0]
+    gpg("--import-ownertrust", input=f"{fpr}:6:\n".encode())
+    gpg("--check-trustdb")
+    path = subprocess.check_output(["gpgconf", "--list-dirs", "agent-socket"], text=True).strip()
+    if os.path.exists(path):
+        os.unlink(path)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    os.chmod(path, 0o600)
+    server.listen(16)
+    print("key", fpr, "is ready", flush=True)
+    while True:
+        threading.Thread(target=forward, args=(server.accept()[0],), daemon=True).start()
+
+
+if __name__ == "__main__":
+    commands = {("new", 4): new, ("load", 3): load, ("relay", 3): relay}
+    command = commands.get((sys.argv[1] if len(sys.argv) > 1 else "", len(sys.argv)))
+    if not command:
+        sys.exit(__doc__)
+    command(*sys.argv[2:])

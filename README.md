@@ -57,12 +57,13 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/06-external-access.yaml` | Optional: CloudFront with client certificates for servers outside AWS |
 | `cloudformation/07-update-check.yaml` | Optional: daily check for new stable versions, once per build target |
 | `cloudformation/08-agent-sources.yaml` | Optional: daily search for [new versions of both agents](#agents), once for all targets |
+| `cloudformation/09-enclave-key.yaml` | Optional: KMS key for the [signing key in a Nitro Enclave](#enclave) |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
 | `config/*-minimal/`, `config/*-minimal-hardened/` | Optional: targets for a [minimal and a hardened image](#minimal) |
 | `kernel/` | Kernel configuration of these images, with the reason for each part, and the script that puts it together |
-| `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent (compiled or from the packages of AWS) and the settings of the minimal images |
+| `overlay/` | Ebuilds that are not in the Gentoo ebuild repository: CloudWatch agent, SSM Agent (compiled or from the packages of AWS), Nitro CLI and the settings of the minimal images |
 | `scripts/gentoo-build-worker` | Builds, signs and publishes the packages on the build server |
 | `scripts/gentoo-client-sync` | Binds a client to the packages of the build servers |
 | `scripts/gentoo-client-update` | Optional: installs new releases on a client once a day |
@@ -71,6 +72,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `scripts/minimal-image` | Installs a minimal image on an empty volume |
 | `scripts/agent-sources` | Collects the source of new agent versions, runs in CodeBuild |
 | `scripts/first-boot` | Prepares the official image without SSH: SSM Agent, DHCP client, kernel package |
+| `enclave/` | Optional: builds the image of the enclave, loads the signing key and connects it with GnuPG |
 | `settings.env.example` | Your tags, Regions and options, copy it to `settings.env` |
 | `deploy.sh` | Deploys the templates in the right order |
 | `ami.sh` | Builds the AMI of the build servers and clients |
@@ -467,6 +469,61 @@ bash deploy.sh revoke eu-west-1 SERIAL           # on the machine with the AWS C
 
 I tested this with a server in a VPC of its own in eu-central-1 (`cloudformation/test-external-server.yaml`). It reached CloudFront over IPv4 and IPv6 and installed 315 packages in 19 minutes without compiling. It requested `app-misc/tmux`, the release with the package was available 27 minutes later. CloudFront refused a connection without a certificate, with a certificate of another CA, with an expired and with a revoked certificate. A valid certificate from a country that was not on the list got a 403. The bucket and the function URL answered a request without CloudFront with 403. After I had removed the permission of CloudFront on the first bucket, the releases still arrived from the second one. The request metric of CloudFront did not count 100 attempts without a certificate.
 
+<a id="enclave"></a>
+
+## Signing key in a Nitro Enclave
+
+Optional, and separate from the build servers: they still read their key from Secrets Manager. In this part, `gpg-agent` runs in an enclave. The instance has packages signed there and never sees the private key. The instance needs a type that [supports enclaves](https://docs.aws.amazon.com/enclaves/latest/user/nitro-enclave.html), for example `m7g.large`, and `--enclave-options Enabled=true` at its start.
+
+The source of the Nitro CLI is on GitHub, so its archive has to be in the package bucket first. The build server fetches the crates itself. The ebuild is in `overlay/`, which `deploy.sh config` uploads:
+
+```bash
+f=aws-nitro-enclaves-cli-1.5.5.tar.gz
+curl -fsSL -o /tmp/$f https://github.com/aws/aws-nitro-enclaves-cli/archive/refs/tags/v1.5.5.tar.gz
+aws s3 cp /tmp/$f s3://gentoo-packages-111122223333-us-west-2/distfiles/      # your account ID, in every build Region
+printf '%s\n' acct-group/ne app-admin/aws-nitro-enclaves-cli >> config/arm64-base/buildonly
+bash deploy.sh config arm64-base && bash deploy.sh build us-west-2 arm64-base
+```
+
+As soon as the release is available, on the instance:
+
+```bash
+sudo gentoo-client-sync && sudo emerge app-admin/aws-nitro-enclaves-cli
+sudoedit /etc/nitro_enclaves/allocator.yaml            # memory_mib: 1024, cpu_count: 1 (2 with two threads per core)
+sudo systemctl enable --now nitro-enclaves-allocator
+```
+
+Copy `enclave/` to `/root/enclave` on the instance. The next commands run there as root:
+
+```bash
+chmod +x build-image enclave-key
+./build-image signer.py signer.eif
+nitro-cli describe-eif --eif-path signer.eif           # PCR0 for the key policy
+```
+
+The KMS key belongs in the Region of the instance. `RoleArn` is the role of the instance:
+
+```bash
+aws cloudformation deploy --stack-name gentoo-enclave-key --template-file cloudformation/09-enclave-key.yaml \
+  --parameter-overrides RoleArn=ROLE_ARN Measurements=PCR0 TagCreatedBy=NAME TagPurpose=PROJECT TagOwner=NAME
+```
+
+Create the signing key once. An enclave accepts one key per start, so start a new one before every `load`:
+
+```bash
+export AWS_USE_DUALSTACK_ENDPOINT=true AWS_DEFAULT_REGION=us-west-2 GNUPGHOME=/root/enclave/gnupg
+nitro-cli run-enclave --eif-path signer.eif --cpu-count 1 --memory 1024      # wait a few seconds before the next command
+./enclave-key new alias/gentoo-enclave-signing key     # key/ contains nothing secret, keep a copy
+nitro-cli terminate-enclave --all
+
+nitro-cli run-enclave --eif-path signer.eif --cpu-count 1 --memory 1024
+./enclave-key load key
+./enclave-key relay key &                              # prints the fingerprint
+BINPKG_GPG_SIGNING_GPG_HOME=$GNUPGHOME BINPKG_GPG_SIGNING_KEY=FINGERPRINT gpkg-sign --allow-unsigned FILE.gpkg.tar
+```
+
+A new version of GnuPG, Python, OpenSSL, glibc or any other library in the image changes PCR0. Add the new value to `Measurements` before you load the key with the new image, separated by a comma, and remove the old one afterwards.
+
 ## Costs
 
 The interface endpoints are billed per hour, also without a running build server: about 30 USD per month and build Region with one Availability Zone. A setup without a standby Region (`SECOND=none`) halves this. Compute, storage, data transfer between Regions, DynamoDB and the optional CloudWatch data are billed in addition.
@@ -474,6 +531,8 @@ The interface endpoints are billed per hour, also without a running build server
 The optional access for servers outside AWS has no charge per hour. CloudFront bills the requests and the data transfer to the internet, Lambda the package requests. The revocation check runs in a CloudFront function that reads a KeyValueStore at every new connection, both are billed per use after their free tier.
 
 Automatic updates add one short Lambda run per day. More important are the additional builds and releases: every release is stored in all your Regions. `KEEP_RELEASES` limits their number. The search for new versions of both agents adds one short CodeBuild run per day.
+
+The KMS key for the enclave is billed per month. The enclave itself has no additional charge.
 
 ## Clean up
 
@@ -490,6 +549,8 @@ aws cloudformation delete-stack --region us-west-2 --stack-name gentoo-infrastru
 ```
 
 The templates keep the buckets, the table `gentoo-builds` and the secret, so that no packages or keys are lost by accident. Delete them separately, together with the AMIs and their snapshots.
+
+The stack `gentoo-enclave-key` also keeps its KMS key. Without this key, nobody can open the signing key again. If you no longer need it, delete it with `aws kms schedule-key-deletion`.
 
 ## Security
 
@@ -508,6 +569,7 @@ The templates keep the buckets, the table `gentoo-builds` and the secret, so tha
 - Automatic updates with `arm64-base` in us-west-2 and clients in eu-west-1: scheduled check, build job, build without a new package, update by the timer, waiting client, removal of packages that are not needed, kernel update with restart, the way back with `withdraw`, and the mail of the alarm. In eu-north-1: the check after a takeover of `arm64-base`, and check and build of `amd64-base` with a client that updates by the timer. With `arm64-minimal` and `arm64-minimal-hardened` in us-west-2: a new kernel by the timer and the way back. With a separate target in us-west-2 and `KEEP_RELEASES=2`: the removal of old releases.
 - The protection of the SSM Agent against `AWS-UpdateSSMAgent` in us-west-2 on arm64: with the base AMI from `ami.sh prepare`, with an update of a minimal client to the new package, and with a new minimal AMI.
 - New versions of the SSM Agent with a separate arm64 target in us-west-2: search, check, build, the mail for a version that cannot be built, update of a client with Run Command and the way back. For the CloudWatch agent, only the search ran, with an older version that the build server then left out. On the same client: both `-bin` packages, and the SSM Agent as a package on the base AMI. On amd64, only the signatures of the `-bin` packages were checked.
+- Signing key in the enclave on `m7g.large` in us-west-2: Nitro CLI from the build server, image built twice with the same PCR0, key created and loaded, package signed, export refused, and three calls to KMS that have to fail. Driver and signing also on `m6a.xlarge`, without KMS.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.

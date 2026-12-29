@@ -1,0 +1,86 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - KMS key that only answers to the enclave with the signing key'
+
+Parameters:
+  RoleArn:
+    Type: String
+    Description: 'Role of the instance that starts the enclave'
+    AllowedPattern: '^arn:[a-z-]+:iam::[0-9]{12}:role/.+$'
+  Measurements:
+    Type: CommaDelimitedList
+    Description: 'PCR0 of the enclave image from "nitro-cli describe-eif". Two values during a change to a new image'
+    AllowedPattern: '^[0-9a-f]{96}$'
+  TagCreatedBy:
+    Type: String
+  TagPurpose:
+    Type: String
+  TagOwner:
+    Type: String
+
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    # Without this key nobody can open the signing key again
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: 'Opens the signing key of the Gentoo packages, only in the enclave'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # The administrators of the account manage the key but cannot use it.
+          # kms:CreateGrant and kms:ReEncryptFrom are missing on purpose, both would be a way around the enclave
+          - Sid: Administration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - 'kms:CancelKeyDeletion'
+              - 'kms:CreateAlias'
+              - 'kms:DeleteAlias'
+              - 'kms:DescribeKey'
+              - 'kms:DisableKey'
+              - 'kms:EnableKey'
+              - 'kms:EnableKeyRotation'
+              - 'kms:GetKeyPolicy'
+              - 'kms:GetKeyRotationStatus'
+              - 'kms:ListGrants'
+              - 'kms:ListKeyPolicies'
+              - 'kms:ListResourceTags'
+              - 'kms:PutKeyPolicy'
+              - 'kms:ScheduleKeyDeletion'
+              - 'kms:TagResource'
+              - 'kms:UntagResource'
+              - 'kms:UpdateAlias'
+              - 'kms:UpdateKeyDescription'
+            Resource: '*'
+          - Sid: Enclave
+            Effect: Allow
+            Principal:
+              AWS: !Ref RoleArn
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: '*'
+            Condition:
+              StringEqualsIgnoreCase:
+                'kms:RecipientAttestation:PCR0': !Ref Measurements
+      Tags:
+        - Key: Name
+          Value: gentoo-enclave-signing
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+  Alias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/gentoo-enclave-signing
+      TargetKeyId: !Ref Key
+
+Outputs:
+  KeyArn:
+    Value: !GetAtt Key.Arn
