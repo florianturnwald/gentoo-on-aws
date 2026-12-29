@@ -30,6 +30,7 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 8. [Gentoo Hardened](https://repost.aws/articles/AR5ulSuKopTiu0W9PmZPyutw/gentoo-hardened-on-ec2-example-t9g-t8i-and-t3a-kernel-with-lockdown-and-without-modules-ssm-only)
 9. [Automatic updates from your own build server](https://repost.aws/articles/ARU_Z6KrNpTu-YlZBFzT_2Hg/keeping-gentoo-on-ec2-up-to-date-automatic-updates-from-your-own-build-server-example-eventbridge-scheduler-lambda-systemd-timer)
 10. [New versions of the SSM Agent and the CloudWatch agent](https://repost.aws/articles/ARYycJjL_bQKuzVfl4eOiYKA/keeping-the-ssm-agent-and-the-cloudwatch-agent-current-on-gentoo-example-own-ebuilds-packages-signed-by-aws-state-manager)
+11. [The signing key in a Nitro Enclave](https://repost.aws/articles/ARdwEIYznMT_e23cqMXJmIVA/signing-gentoo-packages-in-a-nitro-enclave-example-graviton-kms-attestation-gpkg-sign)
 
 The re:Post Selection [Gentoo on AWS](https://repost.aws/selections/KPc9iTlkKGS3CSWLFDylrl2g/gentoo-on-aws-base-ami-build-server-signed-binary-packages-amd64-your-own-ebuilds-and-servers-outside-aws) lists the articles together with the documentation behind them.
 
