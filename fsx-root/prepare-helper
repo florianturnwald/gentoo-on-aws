@@ -1,0 +1,22 @@
+#!/bin/bash
+# Prepares the Gentoo of the helper instance for iSCSI and multipath. copy-root copies this system to the LUN afterwards
+set -euo pipefail; export HOME=/root LC_ALL=C.UTF-8
+emerge --getbinpkg --noreplace --quiet-build=y --color=n sys-block/open-iscsi sys-fs/multipath-tools sys-fs/dosfstools
+
+cat > /etc/dracut.conf.d/iscsi-root.conf <<'C'
+# root file system on an iSCSI LUN with two paths
+add_dracutmodules+=" iscsi multipath systemd-networkd "
+add_drivers+=" ena iscsi_ibft scsi_dh_alua "
+install_items+=" /etc/iscsi/iscsid.conf /etc/multipath.conf "
+C
+cat > /etc/multipath.conf <<'C'
+defaults {
+    find_multipaths no
+    user_friendly_names no
+}
+blacklist {
+    devnode "^nvme"
+}
+C
+# with two paths, a dead one has to be given up quickly. The default is 120 seconds
+sed -i 's/^#\? *node.session.timeo.replacement_timeout = .*/node.session.timeo.replacement_timeout = 5/' /etc/iscsi/iscsid.conf

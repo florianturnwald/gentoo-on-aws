@@ -1,0 +1,104 @@
+#!/bin/bash
+# Copies the running Gentoo of the helper instance to the LUN and prepares it for the start through iPXE.
+# Deletes everything on the LUN. The LUN has to be mapped to the helper instance (lunctl map helper)
+set -euo pipefail; export LC_ALL=C.UTF-8
+# own mount namespace: otherwise the services of systemd see the mounts too and keep the LUN busy
+[ -n "${NS:-}" ] || NS=1 exec unshare --mount --propagation private "$0" "$@"
+read -r ip1 ip2 _ < <(lunctl target)
+t=/mnt/lun; mkdir -p $t /mnt/src
+k=$(uname -r)
+
+echo "== log in to both file servers"
+dmsetup ls 2>/dev/null | awk '/^3600a0980/{print $1}' | sort -r | xargs -r -n1 dmsetup remove || true      # after an aborted run
+iscsiadm -m node --logout > /dev/null 2>&1 || true
+rm -f /etc/iscsi/initiatorname.iscsi; echo "InitiatorName=iqn.2026-12.example.gentoo:helper" > /etc/iscsi/initiatorname.iscsi
+systemctl restart iscsid multipathd
+for ip in "$ip1" "$ip2"; do iscsiadm -m discovery -t sendtargets -p "$ip" > /dev/null; done
+iscsiadm -m node --login > /dev/null
+sleep 4; multipath > /dev/null || true
+dev=$(ls /dev/mapper/3600a0980* | grep -v part | head -1); [ -b "$dev" ]
+multipath -ll
+
+echo "== partitions and file systems"
+kpartx -d -p -part "$dev" || true; udevadm settle
+wipefs -aq "$dev"
+printf 'label: gpt\nsize=512M, type=uefi\ntype=linux\n' | sfdisk -q --no-reread --no-tell-kernel "$dev"
+kpartx -as -p -part "$dev"; udevadm settle
+mkfs.vfat -F32 -n EFI "$dev-part1" > /dev/null
+mkfs.ext4 -qF -L gentoo-root "$dev-part2"
+
+echo "== copy"
+mount "$dev-part2" $t; mount --bind / /mnt/src
+attributes=(--acls --xattrs --xattrs-include='*')
+tar -C /mnt/src --one-file-system "${attributes[@]}" --exclude='./var/cache/binhost/*' --exclude='./var/lib/iscsi/*' \
+  --exclude='./var/lib/amazon/ssm/*' --exclude='./var/log/*' -c . | tar -C $t "${attributes[@]}" -xp
+umount /mnt/src
+mkdir -p $t/var/log/journal
+mount "$dev-part1" $t/efi       # after tar, because FAT knows no ACLs
+
+echo "== settings of the system on the LUN"
+printf 'UUID=%s / ext4 defaults,noatime 0 1\nUUID=%s /efi vfat umask=0077 0 2\n' \
+  "$(blkid -s UUID -o value "$dev-part2")" "$(blkid -s UUID -o value "$dev-part1")" > $t/etc/fstab
+
+# dracut takes the initiator name from the iBFT and stores it here. So it always belongs to the instance that runs
+ln -sf /run/initiatorname.iscsi $t/etc/iscsi/initiatorname.iscsi
+
+# the network has to stay up as long as the root file system is in use
+rm -f $t/etc/systemd/network/*cloud-init*
+printf 'network: {config: disabled}\ngrowpart: {mode: "off"}\nresize_rootfs: false\n' > $t/etc/cloud/cloud.cfg.d/99-iscsi-root.cfg
+cat > $t/etc/systemd/network/10-iscsi-root.network <<'N'
+[Match]
+Driver=ena
+
+[Network]
+DHCP=yes
+KeepConfiguration=yes
+
+[DHCPv4]
+ClientIdentifier=mac
+SendRelease=no
+N
+
+# dracut logs in only to the file servers that answer at the start. The timer brings the other path back later
+cat > $t/etc/systemd/system/iscsi-paths.service <<'N'
+[Unit]
+Description=Log in to all iSCSI targets of the iBFT
+After=iscsid.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/iscsiadm -m fw --login
+# 8: no answer, 15: already logged in
+SuccessExitStatus=8 15
+N
+cat > $t/etc/systemd/system/iscsi-paths.timer <<'N'
+[Unit]
+Description=Bring back missing paths to the root file system
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target
+N
+
+sed -i '/^GRUB_CMDLINE_LINUX=/d' $t/etc/default/grub
+echo 'GRUB_CMDLINE_LINUX="console=ttyS0,115200n8 rd.iscsi.firmware=1 rd.neednet=1 ip=dhcp"' >> $t/etc/default/grub
+
+echo "== initramfs and GRUB"
+for d in dev proc sys run; do mount --rbind /$d $t/$d; done
+chroot $t systemctl -q enable iscsid.service multipathd.service iscsi-paths.timer
+chroot $t dracut --quiet --force --kver "$k" "/boot/initramfs-$k.img"
+chroot $t grub-install --target=arm64-efi --efi-directory=/efi --removable --no-nvram
+chroot $t grub-mkconfig -o /boot/grub/grub.cfg
+chroot $t cloud-init clean --logs
+truncate -s0 $t/etc/machine-id
+grep -m1 -E '^\s+linux\s' $t/boot/grub/grub.cfg
+
+umount -R $t; sync
+kpartx -d -p -part "$dev"; udevadm settle; multipath -f "${dev##*/}"
+iscsiadm -m node --logout > /dev/null; iscsiadm -m node -o delete
+systemctl stop multipathd.socket multipathd iscsid.socket iscsid
+echo "== done, the LUN is ready"

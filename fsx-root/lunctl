@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Creates the LUN of the root file system and gives it to one instance at a time, through the ONTAP REST API.
+Usage: lunctl setup | map helper|a|b | show | target
+Reads /etc/lunctl.conf and the password of fsxadmin from Secrets Manager."""
+import base64, json, ssl, subprocess, sys, urllib.request
+
+CONF = dict(line.strip().split("=", 1) for line in open("/etc/lunctl.conf") if "=" in line)
+SVM, LUN, SIZE, IQN = "gentoo", "/vol/gentoo_lun/root", 30, "iqn.2026-12.example.gentoo:"
+NAMES = ("helper", "a", "b")
+HOST = f"management.{CONF['FILE_SYSTEM']}.fsx.{CONF['REGION']}.amazonaws.com"
+secret = json.loads(subprocess.check_output(["aws", "secretsmanager", "get-secret-value", "--region", CONF["REGION"],
+    "--secret-id", CONF["SECRET"], "--query", "SecretString", "--output", "text"], text=True))
+AUTH = "Basic " + base64.b64encode(f"{secret['username']}:{secret['password']}".encode()).decode()
+TLS = ssl.create_default_context(cafile=CONF["CA_FILE"])
+
+
+def call(method, path, body=None):
+    req = urllib.request.Request(f"https://{HOST}/api{path}", method=method, data=json.dumps(body).encode() if body else None,
+        headers={"Authorization": AUTH, "Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, context=TLS, timeout=60) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"{method} {path}: {e.code} {e.read().decode()}")
+
+
+def records(path):
+    return call("GET", path)["records"]
+
+
+def lun():
+    return records(f"/storage/luns?svm.name={SVM}&name={LUN}&fields=space.size,status")
+
+
+def maps():
+    return records(f"/protocols/san/lun-maps?svm.name={SVM}&lun.name={LUN}&fields=igroup.name,igroup.uuid,lun.uuid")
+
+
+def target():
+    return records(f"/protocols/san/iscsi/services?svm.name={SVM}&fields=target.name")[0]["target"]["name"]
+
+
+def addresses():
+    lifs = records(f"/network/ip/interfaces?svm.name={SVM}&name=iscsi*&fields=ip.address")
+    return [(i["name"], i["ip"]["address"]) for i in sorted(lifs, key=lambda i: i["name"])]
+
+
+def setup():
+    if not lun():
+        call("POST", "/storage/luns?return_timeout=60", {"svm": {"name": SVM}, "name": LUN, "os_type": "linux",
+            "space": {"size": SIZE * 1024**3, "guarantee": {"requested": False}}})
+    have = {g["name"] for g in records(f"/protocols/san/igroups?svm.name={SVM}")}
+    for n in NAMES:
+        if f"gentoo-{n}" not in have:
+            call("POST", "/protocols/san/igroups", {"svm": {"name": SVM}, "name": f"gentoo-{n}", "protocol": "iscsi",
+                "os_type": "linux", "initiators": [{"name": IQN + n}]})
+
+
+def map_to(name):
+    for m in maps():        # first take the LUN away, then give it to the other instance: never two at the same time
+        if m["igroup"]["name"] != f"gentoo-{name}":
+            call("DELETE", f"/protocols/san/lun-maps/{m['lun']['uuid']}/{m['igroup']['uuid']}")
+            print("removed from", m["igroup"]["name"])
+    if not maps():
+        call("POST", "/protocols/san/lun-maps", {"svm": {"name": SVM}, "lun": {"name": LUN},
+            "igroup": {"name": f"gentoo-{name}"}, "logical_unit_number": 0})
+        print("mapped to   ", f"gentoo-{name}")
+
+
+def show():
+    l = lun()[0]
+    print("LUN      ", LUN, l["space"]["size"] // 1024**3, "GiB", l["status"]["state"])
+    print("mapped to", ", ".join(m["igroup"]["name"] for m in maps()) or "nobody")
+    print("target   ", target())
+    for name, ip in addresses():
+        print(name, "  ", ip)
+    for s in records(f"/protocols/san/iscsi/sessions?svm.name={SVM}&fields=initiator.name,target_portal_group"):
+        print("session  ", s["initiator"]["name"], s["target_portal_group"])
+
+
+match sys.argv[1:]:
+    case ["setup"]: setup(); show()
+    case ["map", name] if name in NAMES: map_to(name)
+    case ["show"]: show()
+    case ["target"]: print(*[ip for _, ip in addresses()], target())
+    case _: sys.exit(__doc__)
