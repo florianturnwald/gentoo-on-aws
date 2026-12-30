@@ -1,0 +1,11 @@
+[Unit]
+Description=Signing key in the Nitro Enclave
+Requires=nitro-enclaves-allocator.service
+After=nitro-enclaves-allocator.service cloud-init.target
+
+[Service]
+ExecStart=/usr/local/sbin/enclave-signer
+ExecStopPost=-/usr/bin/nitro-cli terminate-enclave --all
+
+[Install]
+WantedBy=cloud-init.target

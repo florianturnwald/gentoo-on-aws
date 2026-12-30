@@ -1,0 +1,10 @@
+#!/bin/bash
+# Starts the enclave and opens the signing key with the KMS key of the Region in which this instance runs
+set -e; cd /root/enclave; export HOME=/root
+AWS_DEFAULT_REGION=$(cloud-init query region) AWS_USE_DUALSTACK_ENDPOINT=true GNUPGHOME=/root/enclave/gnupg
+export AWS_DEFAULT_REGION AWS_USE_DUALSTACK_ENDPOINT GNUPGHOME
+echo "Region $AWS_DEFAULT_REGION, instance $(cloud-init query instance_id)"
+nitro-cli run-enclave --eif-path signer.eif --cpu-count 1 --memory 1024
+sleep 6
+./enclave-key load key
+exec ./enclave-key relay key
