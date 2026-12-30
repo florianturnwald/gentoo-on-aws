@@ -542,7 +542,7 @@ Optional, and independent of the build servers. A Gentoo instance starts with iP
 
 **FSx is billed as long as it exists:** about 0.56 USD per hour for the smallest Multi-AZ file system in us-west-2 (Dec 2026), without instances. Delete the stack after a test.
 
-You need a Gentoo AMI for arm64 with systemd, cloud-init, GRUB, the SSM Agent and `sys-kernel/gentoo-kernel-bin`, for example the base AMI from article 1 or 2, or an AMI from `ami.sh`. You also need the three tags in `settings.env` and the VPC in this Region. If you have no client Region yet, this creates the VPC without the build servers:
+You need a Gentoo AMI for arm64 with systemd, cloud-init, GRUB, the SSM Agent and `sys-kernel/gentoo-kernel-bin`, for example the base AMI from article 2, or an AMI from `ami.sh`. You also need the three tags in `settings.env` and the VPC in this Region. If you have no client Region yet, this creates the VPC without the build servers:
 
 ```bash
 aws cloudformation deploy --region us-west-2 --stack-name gentoo-infrastructure --template-file cloudformation/03-client-region.yaml \
