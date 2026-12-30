@@ -2,6 +2,7 @@
 # Gentoo on EC2 (arm64) with the root file system on FSx for NetApp ONTAP, and its move to another Availability Zone.
 # Needs the stack gentoo-infrastructure in this Region (03-client-region.yaml or 01-build-region.yaml).
 # Usage: fsx-root.sh REGION stack AMI          file system, subnets and helper instance, AMI: your Gentoo AMI for arm64
+#                                              ZONES="us-west-2a us-west-2c" chooses the zones, INSTANCE_TYPE the Graviton type
 #        fsx-root.sh REGION prepare            packages on the helper instance, LUN and igroups
 #        fsx-root.sh REGION copy               copies the Gentoo of the helper instance to the LUN, deletes everything on it
 #        fsx-root.sh REGION start a|b          starts the instance in this zone, it waits until the LUN is mapped to it
@@ -11,7 +12,7 @@
 #        fsx-root.sh REGION outage path|zone|off    network ACLs: only the path to the file server in zone A, all of zone A, normal
 set -euo pipefail
 cd "$(dirname "$0")"
-[ $# -ge 2 ] || { sed -n '4,12s/^# \?//p' "$0" >&2; exit 1; }
+[ $# -ge 2 ] || { sed -n '4,13s/^# \?//p' "$0" >&2; exit 1; }
 . scripts/settings.sh
 require CREATED_BY PURPOSE OWNER
 export AWS_REGION=$1 AWS_DEFAULT_REGION=$1 AWS_PAGER=""
@@ -73,6 +74,12 @@ systemctl restart amazon-ssm-agent
 --$b--
 M
 }
+zones_with() { # INSTANCE_TYPE, prints the Availability Zones of the Region that offer it, without Local Zones
+  comm -12 <(aws ec2 describe-availability-zones --filters Name=zone-type,Values=availability-zone Name=state,Values=available \
+      --query 'AvailabilityZones[].ZoneName' --output text | tr '\t' '\n' | sort) \
+    <(aws ec2 describe-instance-type-offerings --location-type availability-zone --filters "Name=instance-type,Values=$1" \
+      --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' '\n' | sort) | xargs
+}
 use_acl() { # SUBNET ACL
   local a
   a=$(aws ec2 describe-network-acls --filters "Name=association.subnet-id,Values=$1" \
@@ -82,6 +89,19 @@ use_acl() { # SUBNET ACL
 
 case "$2 ${3:-}" in
   "stack ami-"*)
+    read -r arch device state < <(aws ec2 describe-images --image-ids "$3" --query 'Images[0].[Architecture,RootDeviceName,State]' --output text)
+    [ "$arch $state" = "arm64 available" ] || die "$3 is not an available AMI for arm64 in $AWS_REGION"
+    # The names of the zones differ between accounts, and not every zone offers every type. An existing stack keeps its values
+    placement=()
+    if ! aws cloudformation describe-stacks --stack-name $stack > /dev/null 2>&1; then
+      type=${INSTANCE_TYPE:-t9g.small}; read -r za zb _ <<<"${ZONES:-$(zones_with "$type")}"
+      if [ -z "$zb" ] && [ -z "${INSTANCE_TYPE:-}" ]; then type=t4g.small; read -r za zb _ <<<"${ZONES:-$(zones_with "$type")}"; fi
+      [ -n "$zb" ] || die "Less than two zones in $AWS_REGION offer $type"
+      echo "$type in $za and $zb"; placement=("ZoneA=$za" "ZoneB=$zb" "HelperInstanceType=$type")
+    fi
+    # helper instance, A and B have 2 vCPUs each and run at the same time. The default quota of a new account is 5
+    quota=$(aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query Quota.Value --output text 2>/dev/null) || quota=
+    [[ ! $quota =~ ^[0-9]+ ]] || [ "${quota%.*}" -ge 6 ] || echo "Your quota for On-Demand Standard instances is ${quota%.*} vCPUs. The test needs 6, request an increase before you start instance B" >&2
     # the first two /24 networks of the VPC belong to its own subnets, this stack takes the third one
     cidr=$(aws cloudformation describe-stacks --stack-name gentoo-infrastructure \
       --query "Stacks[0].Outputs[?ExportName=='Gentoo-VPC-Cidr'].OutputValue" --output text)
@@ -90,7 +110,7 @@ case "$2 ${3:-}" in
     net=$a.$b.$((c + 2))
     aws cloudformation deploy --stack-name $stack --template-file cloudformation/10-fsx-root.yaml --capabilities CAPABILITY_IAM \
       --no-fail-on-empty-changeset ${EXTRA_TAG:+--tags "$EXTRA_TAG"} \
-      --parameter-overrides "TagCreatedBy=$CREATED_BY" "TagPurpose=$PURPOSE" "TagOwner=$OWNER" "HelperImageId=$3" CreateFileSystem=yes \
+      --parameter-overrides "TagCreatedBy=$CREATED_BY" "TagPurpose=$PURPOSE" "TagOwner=$OWNER" "HelperImageId=$3" "HelperRootDevice=$device" CreateFileSystem=yes "${placement[@]}" \
       "Ec2ACidr=$net.0/27" "Ec2BCidr=$net.32/27" "FsxACidr=$net.64/27" "FsxBCidr=$net.96/27" "EndpointCidr=$net.192/26" ;;
   "prepare ")
     # the helper instance has no IPv4 route to this bucket, so the certificates come from here
@@ -121,8 +141,9 @@ grep -vE "^(done|Generating|Found|Adding|Warning|Check)" /var/log/copy-root.log'
     # the public AMI of the iPXE project
     ami=$(aws ec2 describe-images --owners 833372943033 --filters 'Name=name,Values=iPXE *' Name=architecture,Values=arm64 \
       --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)
+    [[ $ami = ami-* ]] || die "No AMI of the iPXE project found in $AWS_REGION. If your account uses Allowed AMIs, allow the owner 833372943033"
     data=$(mktemp); trap 'rm -f "$data"' EXIT; user_data "$3" > "$data"
-    aws ec2 run-instances --image-id "$ami" --instance-type "${INSTANCE_TYPE:-t9g.small}" --subnet-id "$(output "SubnetEc2${3^^}")" \
+    aws ec2 run-instances --image-id "$ami" --instance-type "${INSTANCE_TYPE:-$(output InstanceType)}" --subnet-id "$(output "SubnetEc2${3^^}")" \
       --security-group-ids "$(output SecurityGroupId)" --iam-instance-profile "Name=$(output InstanceProfile)" \
       --metadata-options HttpTokens=required,HttpEndpoint=enabled --user-data "file://$data" \
       --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=1,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' \
@@ -156,5 +177,5 @@ systemctl daemon-reload; systemctl enable --now counter; sleep 4; tail -n3 /root
     esac
     aws ec2 describe-network-acls --filters "Name=association.subnet-id,Values=$ec2,$fsx" \
       --query "NetworkAcls[].[Tags[?Key=='Name'].Value|[0]||'default',join(' ',Associations[?SubnetId=='$ec2'||SubnetId=='$fsx'].SubnetId)]" --output text ;;
-  *) sed -n '4,12s/^# \?//p' "$0" >&2; exit 1 ;;
+  *) sed -n '4,13s/^# \?//p' "$0" >&2; exit 1 ;;
 esac

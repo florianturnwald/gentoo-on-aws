@@ -18,7 +18,7 @@ Gentoo compiles packages from source. On every single instance this costs time a
 
 Gentoo also offers official binary packages. Your own build servers are useful if you want your own USE flags, `CFLAGS`, package selection or signing key.
 
-One part needs no build server: the [root file system of an instance on FSx for NetApp ONTAP](#fsx-root) uses only the VPC and a Gentoo AMI.
+Two parts need no build server: the [root file system of an instance on FSx for NetApp ONTAP](#fsx-root) uses only the VPC and a Gentoo AMI, and its [disaster recovery in another Region](#fsx-dr) brings its own VPCs.
 
 This repository is meant for people who run Gentoo on EC2 or want to try it, and as an example of how these AWS services work together. It belongs to the AWS re:Post article series "Gentoo on AWS":
 
@@ -62,6 +62,9 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `cloudformation/08-agent-sources.yaml` | Optional: daily search for [new versions of both agents](#agents), once for all targets |
 | `cloudformation/09-enclave-key.yaml` | Optional: KMS key for the [signing key in a Nitro Enclave](#enclave) |
 | `cloudformation/10-fsx-root.yaml` | Optional: Multi-AZ file system, subnets and helper instance for the [root file system on FSx for ONTAP](#fsx-root) |
+| `cloudformation/11-fsx-dr.yaml` | Optional: VPC and Single-AZ file system for the [disaster recovery in another Region](#fsx-dr), once per Region |
+| `cloudformation/12-enclave-key-dr.yaml` | Optional: multi-Region KMS key for the signing key, primary key or replica |
+| `cloudformation/13-cluster-peer.yaml` | Optional: passphrase for the cluster peering of the two file systems |
 | `cloudformation/test-external-server.yaml` | Test server for `06`: own VPC, no inbound rule, outbound HTTPS only |
 | `config/arm64-base/` | Portage configuration and package lists of the build target for arm64 |
 | `config/amd64-base/` | The same for amd64, as Gentoo calls 64-bit x86 |
@@ -82,6 +85,7 @@ The Regions in the pictures and examples are the ones of my test. You choose you
 | `deploy.sh` | Deploys the templates in the right order |
 | `ami.sh` | Builds the AMI of the build servers and clients |
 | `fsx-root.sh` | Starts and moves instances with the root file system on FSx for ONTAP |
+| `fsx-dr.sh` | Replicates the root LUN to another Region with SnapMirror and starts the server there |
 | `minimal-ami.sh` | Builds an AMI from the packages of a minimal target |
 | `official-image.sh` | Registers the official Gentoo cloud image as an AMI, if you have no base AMI yet |
 | `sources.sh` | Creates the distfiles for the packages in `overlay/` |
@@ -538,9 +542,18 @@ Optional, and independent of the build servers. A Gentoo instance starts with iP
 
 **FSx is billed as long as it exists:** about 0.56 USD per hour for the smallest Multi-AZ file system in us-west-2 (Dec 2026), without instances. Delete the stack after a test.
 
-You need the stack `gentoo-infrastructure` in the Region and a Gentoo AMI for arm64 with SSM Agent and AWS CLI, for example from `ami.sh`. The new subnets take the third /24 network of this VPC, `10.60.2.0/24` in a client Region. I tested it in the VPC of a client Region only.
+You need a Gentoo AMI for arm64 with systemd, cloud-init, GRUB, the SSM Agent and `sys-kernel/gentoo-kernel-bin`, for example the base AMI from article 1 or 2, or an AMI from `ami.sh`. You also need the three tags in `settings.env` and the VPC in this Region. If you have no client Region yet, this creates the VPC without the build servers:
 
-`prepare` installs `sys-block/open-iscsi`, `sys-fs/multipath-tools` and `sys-fs/dosfstools` on the helper instance. With an AMI from `ami.sh` they come from the Gentoo servers. I did not test an AMI that is bound to your build servers: there, the three packages and their dependencies have to be part of the release first.
+```bash
+aws cloudformation deploy --region us-west-2 --stack-name gentoo-infrastructure --template-file cloudformation/03-client-region.yaml \
+  --capabilities CAPABILITY_IAM --parameter-overrides ClientRegion=us-west-2 TagCreatedBy=NAME TagPurpose=PROJECT TagOwner=NAME
+```
+
+The new subnets take the third /24 network of this VPC, `10.60.2.0/24` in a client Region. I tested it in the VPC of a client Region only.
+
+`stack` takes the first two Availability Zones that offer `t9g.small`, or `t4g.small` if there are less than two. `ZONES="us-west-2b us-west-2c"` and `INSTANCE_TYPE` change this. The helper instance and the instances A and B need 6 vCPUs together. The default [quota](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html) of an account for On-Demand Standard instances is 5, so request an increase first.
+
+`prepare` checks the kernel options and installs `sys-block/open-iscsi`, `sys-fs/multipath-tools`, `sys-fs/dosfstools` and, if it is missing, `app-admin/awscli` on the helper instance. With an AMI of this series they come from the Gentoo servers. I did not test an AMI that is bound to your build servers: there, these packages and their dependencies have to be part of the release first. The build of `app-admin/awscli` needs more memory than a `t9g.small` has, so the script creates a swap file for it and deletes it afterwards.
 
 ```bash
 bash fsx-root.sh us-west-2 stack ami-0123456789abcdef0      # subnets, network ACLs, helper instance, file system
@@ -568,6 +581,44 @@ bash fsx-root.sh us-west-2 outage off
 - After the outage, stop instance A with `aws ec2 stop-instances --skip-os-shutdown --instance-ids ID`. It has lost its root file system and cannot shut down. After that, `move a` and `start a` bring the server back to zone A.
 
 Clean up: `outage off`, terminate `gentoo-root-a` and `gentoo-root-b`, then delete the stack `gentoo-fsx-root`. FSx makes a final backup when CloudFormation deletes the volume. Delete it separately, it is billed too.
+
+<a id="fsx-dr"></a>
+
+## Disaster recovery in another Region
+
+Optional, and independent of all other parts. A Gentoo server has its root LUN on a Single-AZ file system in the primary Region. SnapMirror replicates the volume every five minutes to a file system in the DR Region. After an outage, the server starts there from the replicated LUN. With `ENCLAVE=yes`, the server also has the [signing key in a Nitro Enclave](#enclave), and a multi-Region KMS key opens it in both Regions.
+
+**FSx is billed as long as it exists:** about 0.30 USD per hour in us-west-2 and 0.32 USD per hour in eu-north-1 for the smallest Single-AZ file system (Dec 2026), without instances.
+
+You need the three tags in `settings.env` and a Gentoo AMI for arm64 in the primary Region, with systemd, cloud-init, GRUB, the SSM Agent and `sys-kernel/gentoo-kernel-bin`. For `ENCLAVE=yes`, it also has to contain `app-admin/aws-nitro-enclaves-cli` from `overlay/`.
+
+```bash
+export ENCLAVE=yes                                              # leave this out for a server without an enclave
+bash fsx-dr.sh us-west-2 eu-north-1 stack                       # VPC and file system in both Regions
+bash fsx-dr.sh us-west-2 eu-north-1 helper ami-0123456789abcdef0
+bash fsx-dr.sh us-west-2 eu-north-1 prepare
+bash fsx-dr.sh us-west-2 eu-north-1 key                         # enclave: image, KMS key and replica
+bash fsx-dr.sh us-west-2 eu-north-1 copy                        # copies the Gentoo of the helper instance to the root LUN
+bash fsx-dr.sh us-west-2 eu-north-1 start
+bash fsx-dr.sh us-west-2 eu-north-1 signer                      # enclave: creates the signing key once
+bash fsx-dr.sh us-west-2 eu-north-1 peer                        # VPC, cluster and SVM peering
+bash fsx-dr.sh us-west-2 eu-north-1 mirror                      # DP volume and SnapMirror relationship
+bash fsx-dr.sh us-west-2 eu-north-1 show
+```
+
+The failover:
+
+```bash
+bash fsx-dr.sh us-west-2 eu-north-1 failover
+```
+
+- `failover` makes no call to the primary Region. Keep a copy of this repository and of `settings.env` outside of it, and do not run it in a CloudShell of the primary Region.
+- The script does not stop the server in the primary Region. If that Region is still up, or as soon as it is back, stop the server there: both have the same signing key.
+- The type is `m7g.large` with the enclave and `t4g.small` without it. `INSTANCE_TYPE`, `ZONE_PRIMARY` and `ZONE_DR` change this.
+- The VPCs use 10.70.0.0/24 and 10.71.0.0/24 and are only connected to each other.
+- There is no failback in the script. Setting the relationship back to `SNAPMIRRORED` overwrites the DR Region with the old state of the primary Region.
+
+Clean up: `bash fsx-dr.sh us-west-2 eu-north-1 clean` deletes everything except the two stacks `gentoo-enclave-key-dr` and their KMS keys. Without these keys, nobody can open the signing key again. If you no longer need it, delete the stack in the DR Region first and schedule the deletion of the replica, then the same for the primary key.
 
 ## Costs
 
@@ -615,7 +666,8 @@ The stack `gentoo-enclave-key` also keeps its KMS key. Without this key, nobody 
 - The protection of the SSM Agent against `AWS-UpdateSSMAgent` in us-west-2 on arm64: with the base AMI from `ami.sh prepare`, with an update of a minimal client to the new package, and with a new minimal AMI.
 - New versions of the SSM Agent with a separate arm64 target in us-west-2: search, check, build, the mail for a version that cannot be built, update of a client with Run Command and the way back. For the CloudWatch agent, only the search ran, with an older version that the build server then left out. On the same client: both `-bin` packages, and the SSM Agent as a package on the base AMI. On amd64, only the signatures of the `-bin` packages were checked.
 - Signing key in the enclave on `m7g.large` in us-west-2: Nitro CLI from the build server, image built twice with the same PCR0, key created and loaded, package signed, export refused, and three calls to KMS that have to fail. Driver and signing also on `m6a.xlarge`, without KMS.
-- Root file system on FSx for ONTAP in us-west-2 on `t9g.small` with Linux 6.18.68: all steps of `fsx-root.sh` with a new file system, loss of one path, loss of zone A with takeover and way back, stop and start, and a failover of the file servers while Gentoo was running. An automatic takeover and amd64 were not tested.
+- Root file system on FSx for ONTAP in us-west-2 on `t9g.small` with Linux 6.18.68, with base AMIs that have the AWS CLI and that do not: all steps of `fsx-root.sh` with a new file system, loss of one path, loss of zone A with takeover and way back, stop and start, and a failover of the file servers while Gentoo was running. An automatic takeover and amd64 were not tested.
+- Disaster recovery from us-west-2 to eu-north-1 with `ENCLAVE=yes` on `m7g.large` with Linux 6.18.68: all steps of `fsx-dr.sh`, the server stopped without a shutdown of Gentoo, the start in eu-north-1 from the replicated LUN, a package signed there with the same key, and `aws kms decrypt` without an attestation document refused. The way back to the primary Region, a server without an enclave and amd64 were not tested.
 - For all 17 Regions in the templates: the services, endpoints and instance types exist (checked on Dec 23, 2026). A build was not run in every Region.
 
 All tests ran in one AWS account. Organization policies, quotas or a customer managed KMS key for EBS encryption by default can require changes in yours.
