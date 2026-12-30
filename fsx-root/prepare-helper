@@ -1,6 +1,25 @@
 #!/bin/bash
 # Prepares the Gentoo of the helper instance for iSCSI and multipath. copy-root copies this system to the LUN afterwards
 set -euo pipefail; export HOME=/root LC_ALL=C.UTF-8
+die() { echo "$*" >&2; exit 1; }
+
+# The start from the LUN needs these programs and kernel options. A kernel of your own can lack one of them
+for c in dracut grub-install grub-mkconfig sfdisk cloud-init; do command -v $c > /dev/null || die "missing on this Gentoo: $c"; done
+if [ -e /proc/config.gz ]; then
+  for o in ISCSI_TCP=m SCSI_ISCSI_ATTRS=m ISCSI_IBFT=[ym] BLK_DEV_SD=[ym] SCSI_DH_ALUA=[ym] DM_MULTIPATH=[ym] ENA_ETHERNET=[ym]; do
+    zgrep -q "^CONFIG_$o" /proc/config.gz || die "the kernel $(uname -r) lacks CONFIG_$o, sys-kernel/gentoo-kernel-bin has it"
+  done
+fi
+if mountpoint -q /boot || ! ls /boot/*"$(uname -r)"* > /dev/null 2>&1; then die "the kernel $(uname -r) has to be in /boot on the root file system"; fi
+
+if ! command -v aws > /dev/null; then
+  # building the AWS CLI takes more memory than a small instance has. The swap file is only for this step
+  if [ -z "$(swapon --noheadings)" ] && [ "$(awk '/^MemTotal/{print $2}' /proc/meminfo)" -lt 7000000 ]; then
+    swap=/var/tmp/prepare-helper.swap; trap 'swapoff $swap || true; rm -f $swap' EXIT
+    fallocate -l 4G $swap; chmod 600 $swap; mkswap $swap > /dev/null; swapon $swap
+  fi
+  emerge --getbinpkg --noreplace --quiet-build=y --color=n app-admin/awscli
+fi
 emerge --getbinpkg --noreplace --quiet-build=y --color=n sys-block/open-iscsi sys-fs/multipath-tools sys-fs/dosfstools
 
 cat > /etc/dracut.conf.d/iscsi-root.conf <<'C'

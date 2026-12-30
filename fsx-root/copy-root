@@ -34,7 +34,7 @@ tar -C /mnt/src --one-file-system "${attributes[@]}" --exclude='./var/cache/binh
   --exclude='./var/lib/amazon/ssm/*' --exclude='./var/log/*' -c . | tar -C $t "${attributes[@]}" -xp
 umount /mnt/src
 mkdir -p $t/var/log/journal
-mount "$dev-part1" $t/efi       # after tar, because FAT knows no ACLs
+mkdir -p $t/efi; mount "$dev-part1" $t/efi       # after tar, because FAT knows no ACLs
 
 echo "== settings of the system on the LUN"
 printf 'UUID=%s / ext4 defaults,noatime 0 1\nUUID=%s /efi vfat umask=0077 0 2\n' \
