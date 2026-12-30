@@ -285,6 +285,12 @@ journalctl -b -u enclave-signer -o cat --no-pager 2>/dev/null | grep -E "^(Regio
       volumes() { aws fsx describe-volumes --region "$1" --filters "Name=file-system-id,Values=$2" --query 'Volumes[?OntapConfiguration.StorageVirtualMachineRoot!=`true`].VolumeId' --output text; }
       for id in $(volumes "$r" "$fs"); do aws fsx delete-volume --region "$r" --volume-id "$id" --ontap-configuration SkipFinalBackup=true > /dev/null; done
       gone "volumes $r" volumes "$r" "$fs"
+      # The stack deletes the file system only after the function, and Lambda took 20 minutes to release its network interface.
+      # The file system is billed during this time, so it goes first
+      svms() { aws fsx describe-storage-virtual-machines --region "$1" --filters "Name=file-system-id,Values=$2" --query 'StorageVirtualMachines[].StorageVirtualMachineId' --output text; }
+      for id in $(svms "$r" "$fs"); do aws fsx delete-storage-virtual-machine --region "$r" --storage-virtual-machine-id "$id" > /dev/null; done
+      gone "SVM $r" svms "$r" "$fs"
+      aws fsx delete-file-system --region "$r" --file-system-id "$fs" --query Lifecycle --output text
       aws cloudformation delete-stack --region "$r" --stack-name $stack
       aws cloudformation delete-stack --region "$r" --stack-name gentoo-cluster-peer
     done
