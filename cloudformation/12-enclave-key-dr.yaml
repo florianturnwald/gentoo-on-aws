@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - disaster recovery in another Region: multi-Region KMS key for the signing key in the Nitro Enclave, primary key or replica'
+
+Parameters:
+  RoleArn:
+    Type: String
+    Description: 'Role of the instance that starts the enclave'
+    AllowedPattern: '^arn:[a-z-]+:iam::[0-9]{12}:role/.+$'
+  Measurements:
+    Type: CommaDelimitedList
+    Description: 'PCR0 of the enclave image from "nitro-cli describe-eif". Two values during a change to a new image'
+    AllowedPattern: '^[0-9a-f]{96}$'
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+
+  PrimaryKeyArn:
+    Type: String
+    Default: ''
+    Description: 'Primary Region: empty. DR Region: ARN of the primary key'
+  ReplicaRegion:
+    Type: String
+    Default: ''
+    Description: 'Primary Region: the DR Region, only there a replica can be created. DR Region: empty'
+
+Conditions:
+  Primary: !Equals [!Ref PrimaryKeyArn, '']
+  Replica: !Not [!Equals [!Ref PrimaryKeyArn, '']]
+
+Rules:
+  PrimaryNeedsReplicaRegion:
+    RuleCondition: !Equals [!Ref PrimaryKeyArn, '']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ReplicaRegion, '']]
+        AssertDescription: 'Enter the DR Region as ReplicaRegion'
+
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    Condition: Primary
+    # without this key and its replica nobody can open the signing key again
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      MultiRegion: true
+      PendingWindowInDays: 7
+      Description: 'Opens the signing key of the Gentoo packages, only in the enclave'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # The administrators of the account manage the key but cannot use it.
+          # kms:CreateGrant and kms:ReEncryptFrom are missing on purpose, both would be a way around the enclave
+          - Sid: Administration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - 'kms:CancelKeyDeletion'
+              - 'kms:CreateAlias'
+              - 'kms:DeleteAlias'
+              - 'kms:DescribeKey'
+              - 'kms:DisableKey'
+              - 'kms:EnableKey'
+              - 'kms:EnableKeyRotation'
+              - 'kms:GetKeyPolicy'
+              - 'kms:GetKeyRotationStatus'
+              - 'kms:ListGrants'
+              - 'kms:ListKeyPolicies'
+              - 'kms:ListResourceTags'
+              - 'kms:PutKeyPolicy'
+              - 'kms:ScheduleKeyDeletion'
+              - 'kms:TagResource'
+              - 'kms:UntagResource'
+              - 'kms:UpdateAlias'
+              - 'kms:UpdateKeyDescription'
+            Resource: '*'
+          # Whoever may replicate the key writes the key policy of the replica. Remove this statement when the replica exists
+          - Sid: Replication
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:ReplicateKey'
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:ReplicaRegion': !Ref ReplicaRegion
+          - Sid: Enclave
+            Effect: Allow
+            Principal:
+              AWS: !Ref RoleArn
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: '*'
+            Condition:
+              StringEqualsIgnoreCase:
+                'kms:RecipientAttestation:PCR0': !Ref Measurements
+      Tags:
+        - Key: Name
+          Value: gentoo-enclave-dr
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+  ReplicaKey:
+    Type: AWS::KMS::ReplicaKey
+    Condition: Replica
+    # without this key and its replica nobody can open the signing key again
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: 'Opens the signing key of the Gentoo packages, only in the enclave'
+      PrimaryKeyArn: !Ref PrimaryKeyArn
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # The administrators of the account manage the key but cannot use it.
+          # kms:CreateGrant and kms:ReEncryptFrom are missing on purpose, both would be a way around the enclave
+          - Sid: Administration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - 'kms:CancelKeyDeletion'
+              - 'kms:CreateAlias'
+              - 'kms:DeleteAlias'
+              - 'kms:DescribeKey'
+              - 'kms:DisableKey'
+              - 'kms:EnableKey'
+              - 'kms:EnableKeyRotation'
+              - 'kms:GetKeyPolicy'
+              - 'kms:GetKeyRotationStatus'
+              - 'kms:ListGrants'
+              - 'kms:ListKeyPolicies'
+              - 'kms:ListResourceTags'
+              - 'kms:PutKeyPolicy'
+              - 'kms:ScheduleKeyDeletion'
+              - 'kms:TagResource'
+              - 'kms:UntagResource'
+              - 'kms:UpdateAlias'
+              - 'kms:UpdateKeyDescription'
+            Resource: '*'
+          - Sid: Enclave
+            Effect: Allow
+            Principal:
+              AWS: !Ref RoleArn
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: '*'
+            Condition:
+              StringEqualsIgnoreCase:
+                'kms:RecipientAttestation:PCR0': !Ref Measurements
+      Tags:
+        - Key: Name
+          Value: gentoo-enclave-dr
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+  Alias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/gentoo-enclave-dr
+      TargetKeyId: !If [Primary, !Ref Key, !Ref ReplicaKey]
+
+Outputs:
+  KeyArn:
+    Value: !If [Primary, !GetAtt Key.Arn, !GetAtt ReplicaKey.Arn]

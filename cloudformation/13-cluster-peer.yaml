@@ -1,0 +1,85 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - disaster recovery in another Region: passphrase for the cluster peering of the file systems, once per Region'
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  Passphrase:
+    Description: 'The same value in both Regions, fsx-dr.sh generates it'
+    Type: String
+    NoEcho: true
+    MinLength: 20
+
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: 'Passphrase for the cluster peering, FSx may decrypt it'
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Account
+            Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: FSx
+            Effect: Allow
+            Principal: {Service: fsx.amazonaws.com}
+            Action: 'kms:Decrypt'
+            Resource: '*'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+      Tags:
+        - {Key: Name, Value: gentoo-cluster-peer}
+        - {Key: CREATED_BY, Value: !Ref TagCreatedBy}
+        - {Key: PURPOSE, Value: !Ref TagPurpose}
+        - {Key: OWNER, Value: !Ref TagOwner}
+
+  Secret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: 'Passphrase for the cluster peering of both file systems, needed only once'
+      KmsKeyId: !GetAtt Key.Arn
+      SecretString: !Ref Passphrase
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: gentoo-cluster-peer
+
+  SecretPolicy:
+    Type: AWS::SecretsManager::ResourcePolicy
+    Properties:
+      SecretId: !Ref Secret
+      ResourcePolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: fsx.amazonaws.com}
+            Action: 'secretsmanager:GetSecretValue'
+            Resource: '*'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+
+Outputs:
+  SecretArn:
+    Value: !Ref Secret

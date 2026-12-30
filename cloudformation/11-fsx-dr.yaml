@@ -1,0 +1,428 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Gentoo on AWS - disaster recovery in another Region: VPC, Single-AZ file system and the function that maps the root LUN. Deploy it in both Regions'
+
+Parameters:
+  TagCreatedBy:
+    Description: 'Tag CREATED_BY on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  TagPurpose:
+    Description: 'Tag PURPOSE on all resources, for example the name of the project'
+    Type: String
+    MinLength: 1
+  TagOwner:
+    Description: 'Tag OWNER on all resources, for example your name or team'
+    Type: String
+    MinLength: 1
+  BackupId:
+    Description: 'Backup and restore instead of SnapMirror: ID of the copied backup in this Region. Otherwise empty'
+    Default: ''
+    Type: String
+
+  Zone:
+    Description: 'Availability Zone of the file system and of the server. It has to offer the instance type and FSx for ONTAP'
+    Type: AWS::EC2::AvailabilityZone::Name
+
+  NewVolume:
+    Description: 'yes: volume for the root LUN (primary Region), no: without it (DR Region, the DP volume comes from SnapMirror)'
+    Default: 'yes'
+    AllowedValues: ['yes', 'no']
+    Type: String
+  Cidr:
+    Description: 'IPv4 range of the VPC, different in each Region because of the peering'
+    Default: 10.70.0.0/24
+    Type: String
+  PeerCidr:
+    Description: 'IPv4 range of the VPC in the other Region, for the intercluster LIFs. Empty: no rules for SnapMirror'
+    Default: ''
+    Type: String
+  SvmName:
+    Description: 'Name of the SVM, different in each Region because of the SVM peering'
+    Default: gentoo
+    Type: String
+
+Conditions:
+  HasBackup: !Not [!Equals [!Ref BackupId, '']]
+  HasVolume: !Or [!Condition HasBackup, !Equals [!Ref NewVolume, 'yes']]
+  HasPeer: !Not [!Equals [!Ref PeerCidr, '']]
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref Cidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  VPCIpv6:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  Subnet:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6
+    Properties:
+      AvailabilityZone: !Ref Zone
+      VpcId: !Ref VPC
+      CidrBlock: !Select [0, !Cidr [!Ref Cidr, 2, 7]]
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 1, 64]]
+      AssignIpv6AddressOnCreation: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  EgressOnlyInternetGateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  Ipv6Route:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  SubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+
+  SGInstance:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gentoo instance and Lambda function, no inbound rules
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIpv6: '::/0', Description: 'HTTPS over IPv6 - Systems Manager, Secrets Manager, KMS, Gentoo mirrors'}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIpv6: '::/0', Description: HTTP for Gentoo mirrors over IPv6}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref Cidr, Description: ONTAP REST API}
+        - {IpProtocol: tcp, FromPort: 3260, ToPort: 3260, CidrIp: !Ref Cidr, Description: iSCSI}
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  SGFileSystem:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: FSx for ONTAP, iSCSI and REST API from the Gentoo instance and the function
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3260, ToPort: 3260, SourceSecurityGroupId: !Ref SGInstance, Description: iSCSI}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref SGInstance, Description: ONTAP REST API}
+        - !If [HasPeer, {IpProtocol: tcp, FromPort: 11104, ToPort: 11105, CidrIp: !Ref PeerCidr, Description: SnapMirror from the other Region}, !Ref 'AWS::NoValue']
+        - !If [HasPeer, {IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: !Ref PeerCidr, Description: ICMP between the clusters}, !Ref 'AWS::NoValue']
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  SsmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  SsmInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref SsmRole]
+
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: 'Password of fsxadmin, generated, nobody has to type it'
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fsxadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+        RequireEachIncludedType: true
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  FileSystem:
+    Type: AWS::FSx::FileSystem
+    DependsOn: SubnetRouteTable
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      FileSystemType: ONTAP
+      StorageCapacity: 1024
+      StorageType: SSD
+      SubnetIds: [!Ref Subnet]
+      SecurityGroupIds: [!Ref SGFileSystem]
+      OntapConfiguration:
+        DeploymentType: SINGLE_AZ_1
+        ThroughputCapacity: 128
+        AutomaticBackupRetentionDays: 0
+        FsxAdminPassword: !Sub '{{resolve:secretsmanager:${AdminSecret}:SecretString:password}}'
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  StorageVirtualMachine:
+    Type: AWS::FSx::StorageVirtualMachine
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      FileSystemId: !Ref FileSystem
+      Name: !Ref SvmName
+      RootVolumeSecurityStyle: UNIX
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  Volume:
+    Type: AWS::FSx::Volume
+    Condition: HasVolume
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: gentoo_lun
+      VolumeType: ONTAP
+      BackupId: !If [HasBackup, !Ref BackupId, !Ref 'AWS::NoValue']
+      OntapConfiguration:
+        StorageVirtualMachineId: !Ref StorageVirtualMachine
+        JunctionPath: /gentoo_lun
+        SizeInMegabytes: '102400'
+        SecurityStyle: UNIX
+        StorageEfficiencyEnabled: 'true'
+        SnapshotPolicy: none
+        TieringPolicy: {Name: NONE}
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  LunLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-lun'
+      RetentionInDays: 1
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  LunRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'
+      Policies:
+        - PolicyName: read-fsxadmin-password
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: !Ref AdminSecret}
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+  LunFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [Ipv6Route, SubnetRouteTable, LunLogs]
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-lun'
+      Description: 'Creates the root LUN and the igroup and maps them, through the ONTAP REST API'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt LunRole.Arn
+      Timeout: 120
+      VpcConfig:
+        SubnetIds: [!Ref Subnet]
+        SecurityGroupIds: [!Ref SGInstance]
+        Ipv6AllowedForDualStack: true
+      Environment:
+        Variables:
+          SECRET: !Ref AdminSecret
+          FILE_SYSTEM: !Ref FileSystem
+          SVM: !Ref SvmName
+      Code:
+        ZipFile: |
+          import base64, json, os, ssl, urllib.request
+          import boto3
+          from botocore.config import Config
+
+          SVM, IQN = os.environ["SVM"], "iqn.2026-12.example.gentoo:"
+
+          def handler(event, context):
+              # event: {"ca": the certificates of FSx in this Region, "map": "" or the name of the instance that gets the LUN, "volume": gentoo_lun}
+              LUN = f"/vol/{event.get('volume') or 'gentoo_lun'}/root"
+              sm = boto3.client("secretsmanager", config=Config(connect_timeout=5, retries={"max_attempts": 2}))
+              s = json.loads(sm.get_secret_value(SecretId=os.environ["SECRET"])["SecretString"])
+              auth = "Basic " + base64.b64encode(f"{s['username']}:{s['password']}".encode()).decode()
+              tls = ssl.create_default_context(cadata=event["ca"])
+              host = f"management.{os.environ['FILE_SYSTEM']}.fsx.{os.environ['AWS_REGION']}.amazonaws.com"
+
+              def call(method, path, body=None):
+                  r = urllib.request.Request(f"https://{host}/api{path}", method=method, data=json.dumps(body).encode() if body else None,
+                      headers={"Authorization": auth, "Content-Type": "application/json", "Accept": "application/json"})
+                  try:
+                      with urllib.request.urlopen(r, context=tls, timeout=30) as a:
+                          return json.loads(a.read() or b"{}")
+                  except urllib.error.HTTPError as e:
+                      raise RuntimeError(f"{method} {path}: {e.code} {e.read().decode()}")
+
+              if event.get("call"):       # any other request to the ONTAP REST API, for example the state of SnapMirror
+                  return call(*event["call"])
+              svm = {"name": SVM}
+              get = lambda path, fields="name": call("GET", f"{path}{'&' if '?' in path else '?'}svm.name={SVM}&fields={fields}")["records"]
+              maps = lambda: get("/protocols/san/lun-maps", "igroup.name,igroup.uuid,lun.name,lun.uuid")
+              if name := event.get("map"):
+                  if not get(f"/storage/luns?name={LUN}"):
+                      call("POST", "/storage/luns?return_timeout=60", {"svm": svm, "name": LUN, "os_type": "linux",
+                          "space": {"size": 30 * 1024**3, "guarantee": {"requested": False}}})
+                  if not get(f"/protocols/san/igroups?name={name}"):
+                      call("POST", "/protocols/san/igroups", {"svm": svm, "name": name, "protocol": "iscsi", "os_type": "linux",
+                          "initiators": [{"name": IQN + name}]})
+                  for m in maps():
+                      if (m["igroup"]["name"], m["lun"]["name"]) != (name, LUN):
+                          call("DELETE", f"/protocols/san/lun-maps/{m['lun']['uuid']}/{m['igroup']['uuid']}")
+                  if not maps():
+                      call("POST", "/protocols/san/lun-maps", {"svm": svm, "lun": {"name": LUN}, "igroup": {"name": name}, "logical_unit_number": 0})
+              return {"LUN": [f"{l['name']} {l['space']['size'] // 1024**3} GiB {l['status']['state']} WWID 3600a0980{l['serial_number'].encode().hex()}"
+                      for l in get("/storage/luns", "space.size,status.state,serial_number")],
+                  "mapped": [f"{m['lun']['name']} to {m['igroup']['name']}" for m in maps()],
+                  "target": get("/protocols/san/iscsi/services", "target.name")[0]["target"]["name"],
+                  "addresses": sorted(i["ip"]["address"] for i in get("/network/ip/interfaces?name=iscsi*", "ip.address")),
+                  "sessions": [x["initiator"]["name"] for x in get("/protocols/san/iscsi/sessions", "initiator.name")]}
+      Tags:
+        - Key: CREATED_BY
+          Value: !Ref TagCreatedBy
+        - Key: PURPOSE
+          Value: !Ref TagPurpose
+        - Key: OWNER
+          Value: !Ref TagOwner
+        - Key: Name
+          Value: !Ref 'AWS::StackName'
+
+Outputs:
+  VpcId:
+    Value: !Ref VPC
+  RouteTable:
+    Value: !Ref RouteTable
+  Svm:
+    Value: !Ref StorageVirtualMachine
+  Subnet:
+    Value: !Ref Subnet
+  SecurityGroup:
+    Value: !Ref SGInstance
+  InstanceProfile:
+    Value: !Ref SsmInstanceProfile
+  FileSystem:
+    Value: !Ref FileSystem
+  Function:
+    Value: !Ref LunFunction
+  RoleArn:
+    Value: !GetAtt SsmRole.Arn
