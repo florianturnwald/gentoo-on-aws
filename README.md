@@ -34,6 +34,7 @@ This repository is meant for people who run Gentoo on EC2 or want to try it, and
 10. [New versions of the SSM Agent and the CloudWatch agent](https://repost.aws/articles/ARYycJjL_bQKuzVfl4eOiYKA/keeping-the-ssm-agent-and-the-cloudwatch-agent-current-on-gentoo-example-own-ebuilds-packages-signed-by-aws-state-manager)
 11. [The signing key in a Nitro Enclave](https://repost.aws/articles/ARdwEIYznMT_e23cqMXJmIVA/signing-gentoo-packages-in-a-nitro-enclave-example-graviton-kms-attestation-gpkg-sign)
 12. [Booting over iSCSI with the root volume on FSxN](https://repost.aws/articles/AR5ZU5C-vlTESsxD-FEJt-VQ/booting-gentoo-on-ec2-over-iscsi-with-the-root-volume-on-fsxn-example-graviton-t9g-ipxe-on-a-1-gib-ebs-volume-failover-to-another-az)
+13. [Cross-Region DR with SnapMirror, Nitro Enclave and a multi-Region KMS key](https://repost.aws/articles/ARmTLEVLxgQryZ1XHF_Pjgyw/cross-region-dr-for-gentoo-on-ec2-example-iscsi-root-volume-on-fsxn-snapmirror-nitro-enclave-kms-multi-region-key)
 
 The re:Post Selection [Gentoo on AWS](https://repost.aws/selections/KPc9iTlkKGS3CSWLFDylrl2g/gentoo-on-aws-base-ami-build-server-signed-binary-packages-amd64-your-own-ebuilds-and-servers-outside-aws) lists the articles together with the documentation behind them.
 
